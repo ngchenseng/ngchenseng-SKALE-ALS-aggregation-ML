@@ -1,0 +1,120 @@
+import prody
+import MDAnalysis as mda
+import nglview as nv
+from Bio.PDB import PDBParser, Superimposer
+from Bio.PDB.Polypeptide import is_aa
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import os
+
+# --- 1. File Paths and Setup ---
+pdb_dir = "/content/drive/MyDrive/[folder_name]/" #change to your folder path
+wt_pdb = os.path.join(pdb_dir, "sod1_wt.pdb") # change here the red color for the file name
+mutant_pdb = os.path.join(pdb_dir, "sod1_g86r.pdb") # change here for the file name
+
+# --- 2. Load and Align Structures ---
+wt_u = mda.Universe(wt_pdb)
+mutant_u = mda.Universe(mutant_pdb)
+
+parser = PDBParser()
+wt_structure = parser.get_structure("WT", wt_pdb)
+mutant_structure = parser.get_structure("Mutant", mutant_pdb)
+
+# Get corresponding C-alpha atoms from Bio.PDB structures
+wt_atoms = list(wt_structure.get_atoms())
+mutant_atoms = list(mutant_structure.get_atoms())
+
+wt_ca_pdb = [atom for atom in wt_atoms if atom.get_name() == 'CA' and is_aa(atom.get_parent())]
+mutant_ca_pdb = [atom for atom in mutant_atoms if atom.get_name() == 'CA' and is_aa(atom.get_parent())]
+
+# Ensure both lists are of the same length
+min_len = min(len(wt_ca_pdb), len(mutant_ca_pdb))
+wt_ca_pdb = wt_ca_pdb[:min_len]
+mutant_ca_pdb = mutant_ca_pdb[:min_len]
+
+# Superimpose using the atom lists
+super_imposer = Superimposer()
+super_imposer.set_atoms(wt_ca_pdb, mutant_ca_pdb)  
+super_imposer.apply(mutant_ca_pdb)
+
+# Update only the C-alpha atom positions in the mutant universe
+mutant_ca_indices = mutant_u.select_atoms("name CA").indices
+mutant_u.atoms.positions[mutant_ca_indices] = np.array([atom.get_coord() for atom in mutant_ca_pdb])
+
+# --- 3. Convert to ProDy Atoms and Perform NMA ---
+def perform_nma(universe, name):
+    # Select only C-alpha atoms for NMA
+    ag = prody.AtomGroup(name)
+    ag.addCoordset(universe.select_atoms("protein and name CA").positions)
+    print(f"Number of atoms in {name} AtomGroup: {ag.numAtoms()}")  
+
+    # Ensure ANM is built using the correct atom group
+    anm = prody.ANM(name)
+    anm.buildHessian(ag.getCoords(), cutoff=15.0, gamma=1.0)
+    anm.calcModes(n_modes=20)  # Adjust n_modes as needed
+
+    # Ensure fluctuations are calculated using the correct atom group
+    fluctuations = prody.calcSqFlucts(anm)
+    return ag, anm, fluctuations
+
+# Ensure the AtomGroup used for NMA is consistent
+wt_ag, wt_anm, wt_fluctuations = perform_nma(wt_u, "WT")
+mutant_ag, mutant_anm, mutant_fluctuations = perform_nma(mutant_u, "Mutant")
+
+# --- 4. Plot Fluctuations ---
+plt.figure(figsize=(10, 6))
+plt.plot(wt_fluctuations, label="WT")
+plt.plot(mutant_fluctuations, label="Mutant")
+plt.xlabel("Residue Index")
+plt.ylabel("Fluctuation (arbitrary units)")
+plt.title("Residue Fluctuations: WT vs. Mutant")
+plt.legend()
+plt.grid(True)
+plt.savefig("fluctuations.png")
+plt.show()
+
+# --- 5. Create DataFrame for Comparison ---
+df = pd.DataFrame({'Residue': range(1, len(wt_fluctuations) + 1),
+                   'WT_Fluctuation': wt_fluctuations,
+                   'Mutant_Fluctuation': mutant_fluctuations})
+
+# Calculate difference in fluctuations
+df['Fluctuation_Difference'] = df['Mutant_Fluctuation'] - df['WT_Fluctuation']
+
+# Save to CSV
+df.to_csv("fluctuation_SOD1_G86R.csv", index=False)
+print("Fluctuation data saved to fluctuation_SOD1_G86R.csv")
+
+# --- 6. Visualize Normal Modes (NGL) ---
+def visualize_mode(universe, ag, anm, mode_index=1, amplitude=2.0):
+    mode = anm[mode_index - 1]  # ProDy modes are 0-indexed
+    # Select only C-alpha atoms for visualization
+    ca_universe = universe.select_atoms("protein and name CA")
+    view = nv.show_mdanalysis(ca_universe) # Pass ca_universe instead of universe
+    view.add_representation('cartoon', selection='protein')
+
+    # Create trajectory
+    n_frames = 21  # Adjust number of frames for smoother motion
+    coords = ag.getCoords()
+    mode_vectors = mode.getEigvecs()
+
+    # Debugging information (You can remove this later)
+    print(f"Mode vectors shape: {mode_vectors.shape}")
+    print(f"Number of atoms in AtomGroup: {ag.numAtoms()}")
+
+    # Ensure the mode vectors match the number of atoms
+    if mode_vectors.shape[0] != ag.numAtoms():
+        raise ValueError(f"Mismatch between mode vectors ({mode_vectors.shape[0]}) and atom count ({ag.numAtoms()}).")
+
+    trajectory = np.zeros((n_frames, ag.numAtoms(), 3))
+
+    for i, t in enumerate(np.linspace(-1, 1, n_frames)):
+        deformed_coords = coords + mode_vectors * amplitude * t
+        trajectory[i] = deformed_coords
+
+    view.add_trajectory(trajectory)
+    view.center()
+    return view
+
+print("Normal mode visualization complete.")
