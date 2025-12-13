@@ -52,7 +52,7 @@ def perform_nma(universe, name):
     # Ensure ANM is built using the correct atom group
     anm = prody.ANM(name)
     anm.buildHessian(ag.getCoords(), cutoff=15.0, gamma=1.0)
-    anm.calcModes(n_modes=20)  # Adjust n_modes as needed
+    anm.calcModes(n_modes=20) 
 
     # Ensure fluctuations are calculated using the correct atom group
     fluctuations = prody.calcSqFlucts(anm)
@@ -98,8 +98,6 @@ def visualize_mode(universe, ag, anm, mode_index=1, amplitude=2.0):
     n_frames = 21  # Adjust number of frames for smoother motion
     coords = ag.getCoords()
     mode_vectors = mode.getEigvecs()
-
-    # Debugging information (You can remove this later)
     print(f"Mode vectors shape: {mode_vectors.shape}")
     print(f"Number of atoms in AtomGroup: {ag.numAtoms()}")
 
