@@ -1,0 +1,69 @@
+# ===== Step 1: Install & Import Packages =====
+!pip install seaborn matplotlib
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from google.colab import drive
+
+# ===== Step 2: Mount Google Drive =====
+#drive.mount('/content/drive')
+
+# ===== Step 3: Define Input & Output Paths =====
+input_wt = '/content/drive/MyDrive/[folder_name]/hb_wtsod1.csv'
+input_g86r = '/content/drive/MyDrive/[folder_name]/hb_g86r.csv'
+output_folder = '/content/drive/MyDrive/[folder_name]/'
+
+# ===== Step 4: Load Data =====
+wt_df = pd.read_csv(input_wt, encoding='latin1')
+g86r_df = pd.read_csv(input_g86r, encoding='latin1')
+
+# ===== Step 5: Determine correct distance column name =====
+distance_col = [col for col in wt_df.columns if 'Distance' in col][0]
+
+# ===== Step 6: Calculate occupancy & distance =====
+def calculate_stats(df):
+    pairs = df[['Donor_Residue', 'Acceptor_Residue']].apply(lambda x: f"{x[0]}→{x[1]}", axis=1)
+    occupancy = pairs.value_counts(normalize=True)  # Relative occupancy
+    mean_distance = df.groupby(pairs)[distance_col].mean()
+    stats_df = pd.DataFrame({
+        'Occupancy': occupancy,
+        'Mean_Distance': mean_distance
+    }).reset_index().rename(columns={'index': 'Pair'})
+    return stats_df
+
+wt_stats = calculate_stats(wt_df)
+g86r_stats = calculate_stats(g86r_df)
+
+# ===== Step 7: Merge and calculate differences =====
+merged = pd.merge(wt_stats, g86r_stats, on='Pair', how='outer', suffixes=('_WT', '_G86R')).fillna(0)
+merged['Delta_Occupancy'] = merged['Occupancy_G86R'] - merged['Occupancy_WT']
+merged['Delta_Distance'] = merged['Mean_Distance_G86R'] - merged['Mean_Distance_WT']
+
+# ===== Step 8: Scatter Plot (WT vs G86R) =====
+plt.figure(figsize=(10, 6))
+plt.scatter(wt_stats['Occupancy'], wt_stats['Mean_Distance'],
+            label='WT', color='black', alpha=0.7)
+plt.scatter(n345k_stats['Occupancy'], n345k_stats['Mean_Distance'],
+            label='N345K', color='red', alpha=0.7)
+plt.xlabel('Occupancy')
+plt.ylabel('Mean Distance (Å)')
+plt.title('Hydrogen Bond Occupancy vs Distance')
+plt.legend()
+plt.grid(True)
+plt.tight_layout()
+plt.savefig(f'{output_folder}HBond_Occupancy_vs_Distance.svg', format='svg')
+plt.show()
+
+print(f"✅ Scatter plot saved to: {output_folder}[file_name].svg")
+
+# ===== Step 9: Save Difference Matrix =====
+difference_matrix = merged[['Pair', 'Delta_Occupancy', 'Delta_Distance']]
+difference_matrix.to_csv(f'{output_folder}HBond_Difference_Matrix.csv', index=False)
+
+print(f"✅ Difference matrix table saved to: {output_folder}HBond_Difference_Matrix.csv")
+
+# ===== Step 10: Print Summary =====
+print("\n===== Hydrogen Bond Difference Summary =====")
+print(difference_matrix.head())
