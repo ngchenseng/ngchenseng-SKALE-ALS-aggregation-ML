@@ -10,10 +10,6 @@ The pipeline integrates sequence motifs, AlphaFold-derived structural descriptor
 - **Machine Learning**: Implements classification and regression using **XGBoost** and **LightGBM**.
 - **Balancing**: Uses **SMOTE** for class balancing in amyloid vs non-amyloid datasets.
 - **Interpretability**: SHAP values for global and local feature contributions.
-- **Visualization**:
-  - PCA plots with KDE ellipses
-  - UMAP/t-SNE embeddings (robust to version conflicts)
-  - Aggregation kinetics analysis
 - **Reproducibility**: Version-controlled environment with fixed library dependencies.
 
 ---
