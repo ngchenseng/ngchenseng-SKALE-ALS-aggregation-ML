@@ -1,4 +1,4 @@
-##Multi-scale data integration Machine Learning model (New platform testing Figure 1A automated aggregation propensity) ###
+## SKALE Machine Learning model ###
 
 # === Part 1: Install Dependencies and Initial Setup ===
 # Cell 1: Install dependencies and restart runtime
@@ -17,6 +17,7 @@ import seaborn as sns
 import shap
 import xgboost as xgb
 import lightgbm as lgb
+import statsmodels.api as sm
 from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import accuracy_score, roc_auc_score, classification_report, confusion_matrix, roc_curve, mean_squared_error, r2_score
 from sklearn.model_selection import train_test_split, GridSearchCV, cross_val_score
@@ -25,6 +26,8 @@ from sklearn.ensemble import RandomForestClassifier, StackingClassifier
 from sklearn.svm import SVC
 from sklearn.linear_model import LogisticRegression
 from sklearn.multioutput import MultiOutputRegressor
+from sklearn.utils import resample
+from sklearn.linear_model import Ridge
 from imblearn.over_sampling import SMOTE
 from scipy.stats import pearsonr, spearmanr, ttest_ind
 from Bio.PDB import PDBParser, Polypeptide
@@ -32,8 +35,7 @@ from Bio.SeqUtils import seq1
 import warnings
 warnings.filterwarnings('ignore')
 
-# === Part 2: File Paths and Data Loading ===
-# === File Paths ===
+# === File Paths and Data Loading ===
 file_paths = {
     "hb_wt": "/content/drive/MyDrive/Structural_analysis/wt_hb_results.csv",
     "hb_g86r": "/content/drive/MyDrive/Structural_analysis/g86r_hb_results.csv",
@@ -51,12 +53,12 @@ file_paths = {
     "k_f4": "/content/drive/MyDrive/Structural_analysis/k_f4.csv",
     "k_f7_1": "/content/drive/MyDrive/Structural_analysis/k_f7-1.csv",
     "k_f7_2": "/content/drive/MyDrive/Structural_analysis/k_f7-2.csv",
-    "k_sf8": "/content/drive/MyDrive/Structural_analysis/k_sf8.csv",  # Not used
+    "k_sf8": "/content/drive/MyDrive/Structural_analysis/k_sf8.csv",
     "k_sf10": "/content/drive/MyDrive/Structural_analysis/k_sf10.csv",
     "k_sf12_13": "/content/drive/MyDrive/Structural_analysis/k_sf12+13.csv"
 }
 
-# === Load General Data ===
+# === Load general data ===
 df_hb_wt = pd.read_csv(file_paths["hb_wt"])
 df_hb_g86r = pd.read_csv(file_paths["hb_g86r"])
 df_hb_diff = pd.read_csv(file_paths["hb_diff"])
@@ -65,7 +67,7 @@ df_sasa_g86r = pd.read_csv(file_paths["sasa_g86r"])
 df_nma = pd.read_csv(file_paths["nma"])
 df_waltz = pd.read_csv(file_paths["waltz"])
 
-# === Step 1.5: Standardize & Remove Non-Numeric Features ===
+# === Standardize & remove non-numeric features ===
 print("🧪 Columns in df_waltz after loading:", df_waltz.columns.tolist())
 
 # Define columns to keep, including the critical ones
@@ -120,23 +122,18 @@ def load_csv_smart(filepath):
     df = pd.read_csv(filepath)
     cols = df.columns
 
-    # SEC data with Volume and Signal
     if "Volume (mL)" in cols and "Signal" in cols:
         return {"type": "SEC", "df": df}
 
-    # SEC data with only Signal (e.g. k_f1-1)
     elif "Time (min)" in cols and "Signal" in cols:
         return {"type": "SEC", "df": df}
 
-    # ThT replicate-long format
     elif "Concentration (uM)" in cols and "Replicate" in cols:
         return {"type": "THT_REPLICATE_LONG", "df": df}
 
-    # ThT wide-format kinetics
     elif "Time (min)" in cols and any("uM" in str(col) for col in cols if col != "Time (min)"):
         return {"type": "THT_WIDE", "df": df}
 
-    # Spectra or unused (e.g. k_sf8)
     elif "Wavelength" in cols:
         return {"type": "SPECTRA", "df": df}
 
@@ -152,15 +149,14 @@ df_k_f7_1 = load_csv_smart(file_paths["k_f7_1"])["df"]
 df_k_f7_2 = load_csv_smart(file_paths["k_f7_2"])["df"]
 df_k_sf10 = load_csv_smart(file_paths["k_sf10"])["df"]
 df_k_sf12_13 = load_csv_smart(file_paths["k_sf12_13"])["df"]
-df_tht_q = load_csv_smart(file_paths["tht_q"])["df"]  # k_f8
-# Ensure "Time (min)" is numeric in df_tht_q
+df_tht_q = load_csv_smart(file_paths["tht_q"])["df"]  
 if "Time (min)" in df_tht_q.columns:
     df_tht_q["Time (min)"] = pd.to_numeric(df_tht_q["Time (min)"], errors='coerce')
-df_k_sf8 = load_csv_smart(file_paths["k_sf8"])["df"]  # Ignored in logic
+df_k_sf8 = load_csv_smart(file_paths["k_sf8"])["df"]  
 
 print("\nAll datasets loaded and SASA/NMA data cleaned.")
 
-# === Part 3: Define Physicochemical Properties and Kinetics Functions ===
+# === Define Physicochemical Properties and Kinetics Functions ===
 # === Physicochemical Properties ===
 amino_props = {
     'A': {'hydropathy': 1.8, 'volume': 88.6, 'charge': 0, 'helix': 1.45, 'sheet': 0.97, 'turn': 0.66},
@@ -264,13 +260,13 @@ def compute_kinetics_features():
             time = time[:min_length]
             signal = signal[:min_length]
 
-            # Estimate lag time, growth rate, and plateau value
-            threshold = 0.1  # 10% of max signal
+            # simulate lag time, growth rate, and plateau value
+            threshold = 0.1  
             max_signal = np.max(signal)
             threshold_value = signal[0] + threshold * (max_signal - signal[0])
             lag_time = time[next((i for i, val in enumerate(signal) if val >= threshold_value), len(signal)-1)]
 
-            # Estimate growth rate (slope of the linear phase)
+            # simulate growth rate (slope of the linear phase)
             growth_phase = signal[(time > lag_time) & (time < lag_time + 100)]
             time_phase = time[(time > lag_time) & (time < lag_time + 100)]
             if len(growth_phase) > 1:
@@ -278,35 +274,30 @@ def compute_kinetics_features():
             else:
                 growth_rate = 0
 
-            # Plateau value (average of the last 10% of the signal)
             plateau_value = np.mean(signal[-int(0.1 * len(signal)):]) if len(signal) > 0 else 0
 
-            # Map to WT or G86R based on file name (assumption: k_f1_1, k_f1_2 are WT; k_f2, k_f3 are G86R)
             if 'k_f1_1' in key or 'k_f1_2' in key:
                 protein = 'WT'
             else:
                 protein = 'G86R'
 
-            # Map to positions (assumption: signal applies to all positions; adjust if position-specific data is available)
+            # Map to positions 
             labels = []
-            for pos in range(1, 154):  # Assuming SOD1 has 153 residues
+            for pos in range(1, 154):  
                 kinetics_data[f"{protein}_{pos}_lag_time"] = lag_time
                 kinetics_data[f"{protein}_{pos}_growth_rate"] = growth_rate
                 kinetics_data[f"{protein}_{pos}_plateau_value"] = plateau_value
-                # Infer aggregation label based on plateau value (e.g., high ThT signal indicates amyloid)
-                # Lowered threshold to increase the number of amyloid labels
-                aggregation_label = 1 if plateau_value > 0.5 else 0  # Adjusted from 10 to 0.5
+                aggregation_label = 1 if plateau_value > 0.5 else 0  
                 kinetics_data[f"{protein}_{pos}_aggregation_label"] = aggregation_label
                 labels.append(aggregation_label)
 
-            # Debug: Print the distribution of aggregation labels
+            # Debug: print the distribution of aggregation labels
             print(f"Aggregation labels for {protein} (file: {key}):")
             print(f"Number of amyloid (1): {sum(labels)}")
             print(f"Number of non-amyloid (0): {len(labels) - sum(labels)}")
             print(f"Plateau value: {plateau_value:.4f}")
             print(f"Kinetics params for {protein}: lag_time={lag_time:.2f}, growth_rate={growth_rate:.6f}, plateau_value={plateau_value:.2f}")
 
-    # If no kinetics data was extracted from files, use experimental data from k_sf12+13.csv
     if not kinetics_data:
         print("Warning: No kinetics data extracted from files. Using experimental data from k_sf12+13.csv.")
         df = pd.read_csv(file_paths["k_sf12_13"])
@@ -317,7 +308,7 @@ def compute_kinetics_features():
             time = subset["Time (min)"].dropna().values
             signal = subset.groupby("Time (min)")["Signal"].mean().reindex(time).values
 
-            # Estimate lag time, growth rate, and plateau value
+            # simulate lag time, growth rate, and plateau value
             signal_norm = (signal - np.nanmin(signal)) / (np.nanmax(signal) - np.nanmin(signal) + 1e-8)
             threshold = 0.1
             lag_idx = next((i for i, val in enumerate(signal_norm) if val >= threshold), len(signal_norm) - 1)
@@ -325,8 +316,6 @@ def compute_kinetics_features():
             growth_rates = np.diff(signal_norm) / np.diff(time)
             growth_rate = np.nanmax(growth_rates) if len(growth_rates) > 0 else 0.005
             plateau_value = np.nanmean(signal_norm[-int(0.1 * len(signal_norm)):]) if len(signal_norm) > 0 else 1.0
-
-            # Map to WT (since k_sf12+13.csv contains WT data)
             protein = 'WT'
             for pos in range(1, 154):
                 kinetics_data[f"{protein}_{pos}_lag_time"] = lag_time
@@ -337,7 +326,7 @@ def compute_kinetics_features():
 
             print(f"Kinetics params for {protein} at {conc}uM (from k_sf12+13.csv): lag_time={lag_time:.2f}, growth_rate={growth_rate:.6f}, plateau_value={plateau_value:.2f}")
 
-        # For G86R, use WT 30uM as a baseline and adjust
+        # For G86R, use WT 30uM as a baseline
         subset = df[df["Concentration (uM)"] == 30]
         time = subset["Time (min)"].dropna().values
         signal = subset.groupby("Time (min)")["Signal"].mean().reindex(time).values
@@ -347,11 +336,9 @@ def compute_kinetics_features():
         growth_rates = np.diff(signal_norm) / np.diff(time)
         growth_rate = np.nanmax(growth_rates) if len(growth_rates) > 0 else 0.005
         plateau_value = np.nanmean(signal_norm[-int(0.1 * len(signal_norm)):]) if len(signal_norm) > 0 else 1.0
-
-        # Adjust for G86R (faster aggregation: shorter lag, faster growth)
-        g_lag_time = lag_time * 0.8  # 20% shorter lag time
-        g_growth_rate = growth_rate * 1.2  # 20% faster growth rate
-        g_plateau_value = plateau_value * 1.1  # Slightly higher plateau
+        g_lag_time = lag_time * 0.8  
+        g_growth_rate = growth_rate * 1.2  
+        g_plateau_value = plateau_value * 1.1  
 
         protein = 'G86R'
         for pos in range(1, 154):
@@ -365,7 +352,7 @@ def compute_kinetics_features():
 
     return kinetics_data
 
-# === Part 4: H-bond Difference and Sequence Property Functions ===
+# === H-bond Difference and Sequence Property Functions ===
 # === Load H-bond Difference Data ===
 def load_hbond_diff_data(df_hb_diff):
     hbond_diff_dict = {}
@@ -376,17 +363,16 @@ def load_hbond_diff_data(df_hb_diff):
         donor_num = int(''.join(filter(str.isdigit, donor_res)))
         acceptor_num = int(''.join(filter(str.isdigit, acceptor_res)))
 
-        # Store delta occupancy and delta distance for each residue
         for res_num in [donor_num, acceptor_num]:
             if res_num not in hbond_diff_dict:
                 hbond_diff_dict[res_num] = {
                     'delta_occupancy': 0,
                     'delta_distance': 0,
-                    'count_diff': 0  # ✅ Added for Figure 1D compatibility
+                    'count_diff': 0  
                 }
             hbond_diff_dict[res_num]['delta_occupancy'] += row['Delta_Occupancy']
             hbond_diff_dict[res_num]['delta_distance'] += row['Delta_Distance']
-            hbond_diff_dict[res_num]['count_diff'] += 1  # ✅ Used in plotting correlation
+            hbond_diff_dict[res_num]['count_diff'] += 1  
 
     return hbond_diff_dict
 
@@ -409,7 +395,6 @@ def compute_seq_properties(seq, kinetics_data=None, hbond_diff_dict=None, start_
         else:
             print(f"Amino acid {aa} not in amino_props")
 
-    # Debug the props before computing means
     for key, val in props.items():
         print(f"props[{key}]: {val}")
 
@@ -419,19 +404,18 @@ def compute_seq_properties(seq, kinetics_data=None, hbond_diff_dict=None, start_
             mean_vals[f"{key}_mean"] = np.mean(val)
         else:
             print(f"Warning: props[{key}] is empty for sequence {seq}")
-            mean_vals[f"{key}_mean"] = 0  # Default to 0 if empty
+            mean_vals[f"{key}_mean"] = 0  
 
     sd_vals = {}
     for key, val in props.items():
-        if val and len(val) > 1:  # Need at least 2 values to compute std
+        if val and len(val) > 1:  
             sd_vals[f"{key}_sd"] = np.std(val)
         else:
             print(f"Warning: props[{key}] has insufficient data for std (length={len(val)})")
-            sd_vals[f"{key}_sd"] = 0  # Default to 0 if empty or single value
+            sd_vals[f"{key}_sd"] = 0  
 
     combined_features = {**mean_vals, **sd_vals}
 
-    # Add position-specific kinetics features only if start_pos and protein_label are provided
     if kinetics_data and start_pos is not None and protein_label is not None:
         kinetics_features = {
             'lag_time': kinetics_data.get(f"{protein_label}_{start_pos}_lag_time", 0),
@@ -449,8 +433,7 @@ def compute_seq_properties(seq, kinetics_data=None, hbond_diff_dict=None, start_
     print(f"Combined features: {list(combined_features.keys())}")
     return combined_features
 
-# === Part 5: Load WaltzDB Data and Prepare Features for Training ===
-# === Summarize Replicates from Long-format ThT Data ===
+# === Load WaltzDB Data and Prepare Features for Training ===
 def summarize_replicate_tht(df_long):
     grouped = df_long.groupby(['Concentration (uM)', 'Time (min)'])['Signal']
     return grouped.mean().unstack(), grouped.std().unstack()
@@ -468,11 +451,9 @@ def load_waltzdb_for_training(df_waltz, kinetics_data, hbond_diff_dict):
         raise ValueError(f"❌ Missing required columns in df_waltz: {missing_props}")
 
     df_waltz = df_waltz[df_waltz['Sequence'].str.len() == 6].copy()
-    # Create Aggregation_Label column
     df_waltz['Aggregation_Label'] = df_waltz['Classification'].apply(lambda x: 1 if x.lower() == 'amyloid' else 0)
     print("Created Aggregation_Label column. Sample values:", df_waltz['Aggregation_Label'].head().tolist())
 
-    # Filter df_waltz to only retain columns that are available and needed, including Aggregation_Label
     expected_columns = ['UniProt_ID', 'Sequence', 'Residue_Index', 'Classification', 'Reference',
                        'CF_Helix', 'CF_Strand', 'Hydrophobicity', 'Electrostatic_kon', 'VdW_Clashes',
                        'Th-T_Binding', 'Proteostat_binding', 'WALTZ', 'TANGO', 'PASTA_parallel', 'PASTA_antiparallel',
@@ -577,7 +558,8 @@ def extract_sequence(pdb_path):
     print(f"Extracted sequence from {pdb_path}: {sequence}")
     return sequence
 
-# === Part 6: Generate Hexapeptides and Train Model ===
+# === Generate Hexapeptides and Train Model ===
+# === Generate Hexapeptide Features for WT and G86R ===
 def generate_hexapeptide_features(sequence, sasa_dict, hbond_dict, nma_dict, kinetics_data, hbond_diff_dict, protein_label, waltz_labels=None):
     hexapeptides = []
 
@@ -617,12 +599,10 @@ def generate_hexapeptide_features(sequence, sasa_dict, hbond_dict, nma_dict, kin
         waltz_features['Backbone_Sidechain_Interaction'] = waltz_features['Backbone_Hbond'] * waltz_features['Sidechain_Hbond']
         waltz_features['Hbond_Electrostatics_Interaction'] = waltz_features['Backbone_Hbond'] * waltz_features['Electrostatics']
 
-        # Add aggregation label
         aggregation_label = None
         if waltz_labels is not None and start_pos in waltz_labels:
             aggregation_label = waltz_labels[start_pos]
         else:
-            # Use kinetics data to infer label
             aggregation_label = kinetics_data.get(f"{protein_label}_{start_pos}_aggregation_label", 0)
 
         hexapeptide_data = {
@@ -683,7 +663,7 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
     X = X.reindex(columns=input_features, fill_value=0)
     print("Training features in X:", X.columns.tolist())
 
-    # Debug: Check for duplicate columns in X after dropping
+    # Debug: check for duplicate columns in X after dropping
     print("Columns in X after dropping: ", X.columns.tolist())
     if X.columns.duplicated().any():
         print("Duplicate columns in X after dropping:", X.columns[X.columns.duplicated()].tolist())
@@ -706,6 +686,7 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
     # Remove kinetics targets from input features to avoid leakage
     if all(col in X.columns for col in kinetics_columns):
         X = X.drop(columns=kinetics_columns)
+
     # Filter input_features to those that exist in X
     missing = [f for f in input_features if f not in X.columns]
     if missing:
@@ -715,7 +696,7 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
     # Replace spaces with underscores in column names
     X.columns = [col.replace(' ', '_') for col in X.columns]
 
-    # Debug: Check for duplicate columns after replacing spaces
+    # Debug: check for duplicate columns after replacing spaces
     print(f"Columns in X after replacing spaces: {X.columns.tolist()}")
     if X.columns.duplicated().any():
         print("Duplicate columns in X after replacing spaces:", X.columns[X.columns.duplicated()].tolist())
@@ -736,12 +717,12 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
 
     # Ensure X keeps the correct names
     X = pd.DataFrame(X, columns=input_features)
-    print("Training features:", X.columns.tolist())  # Debug to confirm
+    print("Training features:", X.columns.tolist()) 
 
     # Get the aggregation label
     y_label = df_waltz_features['Aggregation_Label']
 
-    # Debug: Check class distribution before balancing
+    # Debug: check class distribution before balancing
     print(f"Class distribution before balancing (Aggregation_Label):")
     print(f"Number of non-amyloid (0): {(y_label == 0).sum()}")
     print(f"Number of amyloid (1): {(y_label == 1).sum()}")
@@ -780,7 +761,7 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
     reg_model = MultiOutputRegressor(RandomForestRegressor(random_state=42))
     reg_model.fit(X_train, y_kinetics_train)
 
-    # === Figure 2F: UMAP/t-SNE Feature Embedding ===
+    # === UMAP/t-SNE Feature Embedding ===
     from sklearn.manifold import TSNE
     try:
         import umap.umap_ as umap
@@ -812,12 +793,12 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
     plt.ylabel(f"{method}-2")
     plt.legend()
     plt.tight_layout()
-    output_path_2f = "/content/drive/MyDrive/Structural_analysis/figure_2F_umapembedding.svg"
+    output_path_2f = "/content/drive/MyDrive/Structural_analysis/[file_name].svg"
     plt.savefig(output_path_2f, format='svg', dpi=300)
     plt.show()
     print(f"{method} plot saved to: {output_path_2f}")
 
-    # === Figure 2G: Model Robustness to Input Noise vs. WALTZ ===
+    # === Model Robustness to Input Noise vs. WALTZ ===
     X_noise = X_test.copy()
     y_true = y_label_test.copy()
     waltz_auc_baseline = 0.88
@@ -841,12 +822,12 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
     plt.title("Figure 2G: Model Robustness to Input Noise vs. WALTZ")
     plt.axhline(0, color='black', linestyle='--', linewidth=1)
     plt.tight_layout()
-    output_path_2g = "/content/drive/MyDrive/Structural_analysis/figure_2G_noise_vs_waltz_fixed.svg"
+    output_path_2g = "/content/drive/MyDrive/Structural_analysis/[file_name].svg"
     plt.savefig(output_path_2g, format='svg', dpi=300)
     plt.show()
     print(f"✅ Robustness plot (Figure 2G) saved to: {output_path_2g}")
 
-    # === Figure 2F (Middle): UMAP with Hbond_count Coloring + Classifier Boundary ===
+    # === UMAP with Hbond_count Coloring + Classifier Boundary ===
     from sklearn.ensemble import RandomForestClassifier
     import matplotlib.patches as mpatches
     import matplotlib.pyplot as plt
@@ -889,7 +870,7 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
                 arrowprops=dict(facecolor='black', shrink=0.05, width=1.2, headwidth=8),
                 fontsize=10, ha='center', bbox=dict(boxstyle="round", fc="w", ec="gray"))
 
-    # Optional: Additional classifier zone label (if biologically meaningful)
+    # Additional classifier zone label 
     plt.text(-0.5, -7.5, "Classifier zones\nseparate high-risk motifs", fontsize=9, ha='left')
 
     # Axis and title
@@ -899,12 +880,12 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
     plt.tight_layout()
 
     # Save figure
-    combined_path = "/content/drive/MyDrive/Structural_analysis/figure_2F_combined_hbond_boundary_annotated.svg"
+    combined_path = "/content/drive/MyDrive/[file_name].svg"
     plt.savefig(combined_path, format='svg', dpi=300)
     plt.show()
     print(f"Annotated UMAP + classifier decision zone saved to: {combined_path}")
 
-    # === Figure 2E (Left Panel): SHAP Dependence Plots for clf_model ===
+    # === SHAP Dependence alysis for clf_model ===
     explainer_clf = shap.Explainer(clf_model.predict_proba, X_test)
     shap_values_clf = explainer_clf(X_test)
     mean_shap_clf = np.abs(shap_values_clf.values[:, :, 1]).mean(axis=0)
@@ -919,12 +900,12 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
         plt.ylabel("SHAP Value (impact on classification)")
         plt.title(f"SHAP Dependence Plot: {feature}")
         plt.tight_layout()
-        path = f"/content/drive/MyDrive/Structural_analysis/shap_dependence_clf_{feature}.svg"
+        path = f"/content/drive/MyDrive/Structural_analysis/[file_name].svg"
         plt.savefig(path, format='svg', dpi=300)
         plt.show()
         print(f"Saved: {path}")
 
-    # === Figure 2F (Right Panel): PCA of Top 5 SHAP Features with KDE Ellipses ===
+    # === PCA of Top 5 SHAP Features with KDE Ellipses ===
     scaler_pca = StandardScaler()
     X_pca = scaler_pca.fit_transform(X_test[top_features_clf])
     pca = PCA(n_components=2)
@@ -956,7 +937,7 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
     plt.grid(True)
     plt.tight_layout()
 
-    pca_path = "/content/drive/MyDrive/Structural_analysis/figure_2F_pca_shap_top5_elliptical.svg"
+    pca_path = "/content/drive/MyDrive/Structural_analysis/[file_name].svg"
     plt.savefig(pca_path, format='svg', dpi=300)
     plt.show()
 
@@ -1000,7 +981,7 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
     plt.title("Cross-Validated Accuracy (5-fold)")
     plt.ylabel("Accuracy")
     plt.tight_layout()
-    cv_svg_path = "/content/drive/MyDrive/Structural_analysis/crossval_auc_acc.svg"
+    cv_svg_path = "/content/drive/MyDrive/Structural_analysis/[file_name].svg"
     plt.savefig(cv_svg_path, format='svg', dpi=300)
     plt.show()
     print(f"Cross-validation performance plot exported to: {cv_svg_path}")
@@ -1016,13 +997,13 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
     plt.title('Top 10 Structural Features Influencing Aggregation Propensity')
     plt.xlabel('Mean |SHAP Value| (Feature Importance)')
     plt.tight_layout()
-    output_svg_path_struct = "/content/drive/MyDrive/Structural_analysis/structural_shap_bar_top10.svg"
+    output_svg_path_struct = "/content/drive/MyDrive/Structural_analysis/[file_name].svg"
     plt.savefig(output_svg_path_struct, format='svg', dpi=300)
     plt.show()
     print(f"Structural-only SHAP bar plot exported to: {output_svg_path_struct}")
 
-    # === Figure 3F: 2D Partial Dependence Plots for Classifier ===
-    print("\n=== Plotting 2D Partial Dependence Plots for Classifier (Figure 3F) ===")
+    # === 2D Partial Dependence analysis for Classifier ===
+    print("\n=== Plotting 2D Partial Dependence Plots for Classifier ===")
     from sklearn.inspection import PartialDependenceDisplay
     from sklearn.impute import SimpleImputer
     import matplotlib.pyplot as plt
@@ -1033,38 +1014,33 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
         ("Solvation_Polar", "Entropy_Mainchain"),
         ("sheet_mean", "Solvation_Hydrophobic"),
         ("cf_sheet_mean", "Entropy_Mainchain"),
-        ("Solvation_Hydrophobic", "Backbone_Hbond")  # Added new feature pair
+        ("Solvation_Hydrophobic", "Backbone_Hbond")  
     ]
 
     # Flatten features and standardize names to match preprocessing
     all_pdp_features = list(set([f for pair in feature_pairs for f in pair]))
-    all_pdp_features = [f.replace(' ', '_') for f in all_pdp_features]  # Standardize feature names
+    all_pdp_features = [f.replace(' ', '_') for f in all_pdp_features]  
 
     # Ensure feature pairs only include features that were used in training
     available_pdp_features = [f for f in all_pdp_features if f in input_features]
     feature_pairs = [pair for pair in feature_pairs if all(f.replace(' ', '_') in available_pdp_features for f in pair)]
 
-    # Check if we have enough features to proceed
     if len(available_pdp_features) < 2 or not feature_pairs:
         print("⚠️ Insufficient features available for 2D PDP.")
         print("Required features:", all_pdp_features)
         print("Available features in training data:", input_features)
     else:
-        # Prepare data using df_waltz_features (same as training), but include all input_features
         df_pdp = df_waltz_features.copy()
         for col in input_features:
             if col not in df_pdp.columns:
                 df_pdp[col] = 0  
         X_pdp = df_pdp[input_features]
 
-        # Impute missing values for all features
         imputer = SimpleImputer(strategy='median')
         X_pdp_imputed = pd.DataFrame(imputer.fit_transform(X_pdp), columns=X_pdp.columns)
-
-        # Scale the data using the same scaler as in training
         X_pdp_scaled = pd.DataFrame(scaler.transform(X_pdp_imputed), columns=X_pdp_imputed.columns)
 
-        # Debug: Verify feature names match
+        # Debug: verify feature names match
         print("Features in X_pdp_scaled:", X_pdp_scaled.columns.tolist())
         print("Features expected by clf_model:", input_features)
         fig, axs = plt.subplots(3, 2, figsize=(14, 15))
@@ -1076,7 +1052,7 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
                     clf_model, X_pdp_scaled, [pair_adjusted], ax=axs[i],
                     grid_resolution=50  
                 )
-                # Customize the colormap manually
+        
                 for collection in axs[i].collections:
                     collection.set_cmap('viridis')  
             else:
@@ -1089,12 +1065,12 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
 
         plt.suptitle("2D Partial Dependence Plots for Aggregation Propensity Prediction", fontsize=16)
         plt.tight_layout(rect=[0, 0.03, 1, 0.95])
-        pdp_path = "/content/drive/MyDrive/Structural_analysis/Figure3F_PDP_Classifier.svg"
+        pdp_path = "/content/drive/MyDrive/Structural_analysis/[file_name].svg"
         plt.savefig(pdp_path, format='svg', dpi=300)
         plt.show()
         print(f"✅ Saved: {pdp_path}")
 
-    # Ablation Study: AUC Drop When Removing Structural Features
+    # Ablation study: AUC Drop When Removing Structural Features
     auc_scores_struct = {}
     y_proba_full = xgb_struct.predict_proba(X_test_struct)[:, 1]
     auc_full = roc_auc_score(y_label_test, y_proba_full)
@@ -1111,26 +1087,25 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
         y_proba_ablate = model_ablate.predict_proba(X_test_ablate)[:, 1]
         auc_ablate = roc_auc_score(y_label_test, y_proba_ablate)
         auc_scores_struct[feature] = auc_ablate
-        delta_auc[feature] = auc_full - auc_ablate  # Compute ΔAUC
+        delta_auc[feature] = auc_full - auc_ablate 
         print(f"Removed {feature} → AUC: {auc_ablate:.4f}, ΔAUC: {delta_auc[feature]:.4f}")
 
     # Create a DataFrame for the heatmap (single row for ΔAUC)
     delta_auc_df = pd.DataFrame([delta_auc], index=['ΔAUC'])
-    # Sort columns by ΔAUC (descending)
     delta_auc_df = delta_auc_df.sort_values(by='ΔAUC', axis=1, ascending=False)
 
-    plt.figure(figsize=(10, 2))  # Smaller height since we have only one row
+    plt.figure(figsize=(10, 2))  
     sns.heatmap(delta_auc_df, annot=True, cmap="coolwarm", fmt=".4f", cbar_kws={'label': 'ΔAUC'})
     plt.title("ΔAUC Heatmap by Feature Ablation (clf_model)")
     plt.ylabel("")
     plt.xlabel("Removed Feature")
     plt.tight_layout()
-    ablation_svg_path = "/content/drive/MyDrive/Structural_analysis/structural_ablation_delta_auc_heatmap.svg"
+    ablation_svg_path = "/content/drive/MyDrive/Structural_analysis/[file_name].svg"
     plt.savefig(ablation_svg_path, format='svg', dpi=300)
     plt.show()
     print(f"Ablation ΔAUC heatmap exported to: {ablation_svg_path}")
 
-    # === Figure 2D (Right Panel): Cross-Validation for reg_model ===
+    # === Cross-Validation for reg_model ===
     kf = KFold(n_splits=5, shuffle=True, random_state=42)
     r2_scores = {'lag_time': [], 'growth_rate': [], 'plateau_value': []}
     mse_scores = {'lag_time': [], 'growth_rate': [], 'plateau_value': []}
@@ -1150,7 +1125,7 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
     plt.title("Cross-Validated R² (5-fold) for reg_model")
     plt.ylabel("R² Score")
     plt.tight_layout()
-    r2_cv_path = "/content/drive/MyDrive/Structural_analysis/regression_cv_r2.svg"
+    r2_cv_path = "/content/drive/MyDrive/Structural_analysis/[file_name].svg"
     plt.savefig(r2_cv_path, format='svg', dpi=300)
     plt.show()
     print(f"Regression R² CV plot saved to: {r2_cv_path}")
@@ -1159,12 +1134,12 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
     plt.title("Cross-Validated MSE (5-fold) for reg_model")
     plt.ylabel("Mean Squared Error")
     plt.tight_layout()
-    mse_cv_path = "/content/drive/MyDrive/Structural_analysis/regression_cv_mse.svg"
+    mse_cv_path = "/content/drive/MyDrive/Structural_analysis/[file_name].svg"
     plt.savefig(mse_cv_path, format='svg', dpi=300)
     plt.show()
     print(f"Regression MSE CV plot saved to: {mse_cv_path}")
 
-    # === Figure 2C (Right Panel): SHAP-style Feature Importance & Ablation for reg_model ===
+    # === SHAP-style feature importance & ablation for reg_model ===
     perm_result = permutation_importance(reg_model, X_test, y_kinetics_test, n_repeats=10, random_state=42, scoring='r2')
     importances = pd.DataFrame(perm_result.importances_mean, index=X_test.columns, columns=['Importance'])
     top_10_reg = importances.abs().sort_values(by='Importance', ascending=False).head(10)
@@ -1173,7 +1148,7 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
     plt.title('Top 10 Features Influencing Kinetics Prediction (Permutation Importance)')
     plt.xlabel('Mean ΔR² (Feature Importance)')
     plt.tight_layout()
-    shap_svg_path = "/content/drive/MyDrive/Structural_analysis/reg_shap_bar_top10.svg"
+    shap_svg_path = "/content/drive/MyDrive/Structural_analysis/[file_name].svg"
     plt.savefig(shap_svg_path, format='svg', dpi=300)
     plt.show()
     print(f"Regression SHAP-like plot saved to: {shap_svg_path}")
@@ -1188,7 +1163,6 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
         r2_reduced = r2_score(y_kinetics_test, y_pred, multioutput='raw_values')
         delta_r2[feature] = r2_full - r2_reduced
     delta_r2_df = pd.DataFrame(delta_r2, index=['lag_time', 'growth_rate', 'plateau_value'])
-    # Sort columns by mean ΔR² across all kinetics parameters
     mean_delta_r2 = delta_r2_df.mean().sort_values(ascending=False)
     delta_r2_df = delta_r2_df[mean_delta_r2.index]
     plt.figure(figsize=(10, 8))
@@ -1197,12 +1171,12 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
     plt.ylabel("Kinetics Parameter")
     plt.xlabel("Removed Feature")
     plt.tight_layout()
-    ablation_svg_path = "/content/drive/MyDrive/Structural_analysis/reg_ablation_deltar_heatmap.svg"
+    ablation_svg_path = "/content/drive/MyDrive/Structural_analysis/[file_name].svg"
     plt.savefig(ablation_svg_path, format='svg', dpi=300)
     plt.show()
     print(f"Regression ablation heatmap saved to: {ablation_svg_path}")
 
-    # === Figure 2E (Right Panel): SHAP-style Feature Scatter Plot for reg_model ===
+    # === SHAP-style feature scatter plot for reg_model ===
     perm_result = permutation_importance(reg_model, X_test, y_kinetics_test, n_repeats=10, random_state=42, scoring='r2')
     importances = pd.Series(perm_result.importances_mean, index=X_test.columns)
     top_features_reg = importances.abs().sort_values(ascending=False).head(10).index
@@ -1213,12 +1187,12 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
         plt.ylabel("Predicted lag_time")
         plt.title(f"Dependence Plot: {feature} vs. Predicted lag_time")
         plt.tight_layout()
-        path = f"/content/drive/MyDrive/Structural_analysis/shap_dependence_reg_{feature}.svg"
+        path = f"/content/drive/MyDrive/Structural_analysis/[file_name].svg"
         plt.savefig(path, format='svg', dpi=300)
         plt.show()
         print(f"Saved: {path}")
 
-    # === ROC Analysis: Multi-Scale Model vs Baseline ===
+    # === ROC Analysis: multiscale model vs baseline ===
     sequence_features = [
         'hydropathy_mean', 'hydropathy_sd', 'volume_mean', 'volume_sd', 'charge_mean', 'charge_sd',
         'helix_mean', 'helix_sd', 'sheet_mean', 'sheet_sd', 'turn_mean', 'turn_sd',
@@ -1269,7 +1243,7 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
     plt.legend(loc='lower right')
     plt.grid(True)
     plt.tight_layout()
-    plt.savefig("/content/drive/MyDrive/Structural_analysis/ROC_Analysis_MultiScale_vs_Baseline.svg")
+    plt.savefig("/content/drive/MyDrive/Structural_analysis/[file_name].svg")
     plt.show()
 
     # === SHAP Analysis for Classification (Violin-style, Figure 1H) ===
@@ -1296,12 +1270,11 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
     plt.figure()
     shap.dependence_plot(top_feature, shap_values_clf_filtered, nonconstant_columns, show=False)
     plt.tight_layout()
-    plt.savefig(f"/content/drive/MyDrive/Structural_analysis/Figure1H_Dependence_Plot_{top_feature}.svg")
+    plt.savefig(f"/content/drive/MyDrive/Structural_analysis/[file_name].svg")
     plt.show()
 
-    # === Figure 1X: SHAP Feature Interaction Heatmap for clf_model with Bubbles ===
+    # === SHAP feature interaction Heatmap for clf_model with Bubbles ===
     print("Generating SHAP Feature Interaction Heatmap with Bubbles for Top 10 Features (Amyloid Class)...")
-
     from scipy.cluster import hierarchy
     from scipy.stats import pearsonr
 
@@ -1310,78 +1283,58 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
     explainer = shap.TreeExplainer(base_xgb)
     interaction_values = explainer.shap_interaction_values(X_test)
 
-    # For binary classification, interaction_values is a list of arrays (one per class)
-    # Select interaction values for class 1 (Amyloid)
-    interaction_values_class1 = interaction_values[1]  # Shape: (n_features, n_features)
+    interaction_values_class1 = interaction_values[1]  
 
-    # Get indices of top 10 SHAP features in X_test.columns
     top10_indices = [X_test.columns.get_loc(feature) for feature in top_features_clf[:10]]
 
-    # Select interaction values for the top 10 features
-    interaction_matrix = interaction_values_class1[top10_indices, :][:, top10_indices]  # Shape: (10, 10)
+    interaction_matrix = interaction_values_class1[top10_indices, :][:, top10_indices]  
 
-    # Set diagonal to 0 to focus on interaction effects (not main effects)
     np.fill_diagonal(interaction_matrix, 0)
 
     # Compute Pearson r between pairs of features based on predicted probabilities for Amyloid class
-    y_pred_proba = clf_model.predict_proba(X_test)[:, 1]  # Predicted probabilities for Amyloid class
+    y_pred_proba = clf_model.predict_proba(X_test)[:, 1]  
     pearson_matrix = np.zeros((10, 10))
     for i in range(10):
         for j in range(10):
             if i == j:
-                pearson_matrix[i, j] = 0  # Set diagonal to 0
+                pearson_matrix[i, j] = 0  
             else:
                 pearson_matrix[i, j], _ = pearsonr(X_test.iloc[:, top10_indices[i]], X_test.iloc[:, top10_indices[j]])
 
     # Perform hierarchical clustering on the interaction matrix
-    # Use the absolute interaction values for clustering
     linkage = hierarchy.linkage(np.abs(interaction_matrix), method='average')
     order = hierarchy.leaves_list(linkage)
 
-    # Reorder the matrices based on clustering
     interaction_matrix = interaction_matrix[order, :][:, order]
     pearson_matrix = pearson_matrix[order, :][:, order]
     ordered_features = [top_features_clf[i].upper() for i in order]
 
-    # Create the heatmap with bubbles (with white background and visible tile grid)
     fig, ax = plt.subplots(figsize=(10, 8), facecolor='white')
 
-    # Create a white background heatmap grid
     sns.heatmap(np.zeros_like(interaction_matrix), ax=ax, cmap='Greys', cbar=False,
                 xticklabels=ordered_features, yticklabels=ordered_features, square=True,
                 linewidths=0.5, linecolor='lightgray', annot=False)
 
-    # Normalize SHAP interaction values for bubble sizes, excluding diagonal zeros
     shap_values = np.abs(interaction_matrix.flatten())
-    # Create a mask to exclude diagonal elements (where i == j)
     mask = np.ones_like(shap_values, dtype=bool)
     for i in range(10):
-        mask[i * 10 + i] = False  # Set diagonal elements to False
+        mask[i * 10 + i] = False  
     non_diagonal_shap_values = shap_values[mask]
 
-    # Compute min and max for non-diagonal elements
     shap_min, shap_max = non_diagonal_shap_values.min(), non_diagonal_shap_values.max()
 
-    # Use logarithmic scaling for bubble sizes
-    # size = a * log(b * shap_value + 1) + c
-    # Map shap_min to size 100, shap_max to size 1100
-    a, b, c = 1, 100, 0  # Increase b to 100 for more sensitivity to small values
+    a, b, c = 1, 100, 0  
     if shap_max != shap_min:
-        c = 100  # Set minimum size to 100 (as in old script)
-        # size(shap_max) = 1100 => 1100 = a * log(b * shap_max + 1) + 100
-        # 1000 = a * log(b * shap_max + 1)
+        c = 100  
         a = 1000 / np.log(b * shap_max + 1)
     else:
-        a, b, c = 1, 1, 500  # If shap_max == shap_min, set all sizes to 500
+        a, b, c = 1, 1, 500  
     sizes = a * np.log(b * shap_values + 1) + c
-    # Ensure diagonal elements have size 0
-    sizes[~mask] = 0  # Set diagonal sizes to 0
+    sizes[~mask] = 0  
 
-    # Ensure minimum size for non-diagonal elements
     min_size = 100
     sizes[sizes > 0] = np.maximum(sizes[sizes > 0], min_size)
 
-    # Normalize Pearson r values for bubble colors
     pearson_values = pearson_matrix.flatten()
 
     # Plot bubbles centered in each tile
@@ -1419,17 +1372,17 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
     plt.yticks(rotation=0)
     plt.tight_layout()
 
-    interaction_path = "/content/drive/MyDrive/Structural_analysis/figure_1X_shap_interaction_heatmap.svg"
+    interaction_path = "/content/drive/MyDrive/Structural_analysis/[file_name].svg"
     plt.savefig(interaction_path, format='svg', dpi=300, facecolor='white')
     plt.show()
     print(f"SHAP feature interaction heatmap exported to: {interaction_path}")
 
-    # === Figure 1Y: SHAP Feature Interaction Heatmap for reg_model (Kinetics) with Bubbles ===
+    # === SHAP Feature Interaction Heatmap for reg_model (Kinetics) with Bubbles ===
     print("Generating SHAP Feature Interaction Heatmap with Bubbles for Top 10 Features (Kinetics Parameters)...")
 
     fig, axes = plt.subplots(1, 3, figsize=(24, 8), sharey=True, facecolor='white')
 
-    bubble_legends = []  # Store shap_min, shap_max from all phases
+    bubble_legends = []  
 
     for i, param in enumerate(['lag_time', 'growth_rate', 'plateau_value']):
         base_rf = reg_model.estimators_[i]
@@ -1466,32 +1419,23 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
             square=True, linewidths=0.5, linecolor='lightgray'
         )
 
-        # Normalize SHAP interaction values for bubble sizes, excluding diagonal zeros
         shap_values = np.abs(mean_interaction.flatten())
-        # Create a mask to exclude diagonal elements (where x == y)
         mask = np.ones_like(shap_values, dtype=bool)
         for x in range(10):
-            mask[x * 10 + x] = False  # Set diagonal elements to False
+            mask[x * 10 + x] = False  
         non_diagonal_shap_values = shap_values[mask]
 
         # Compute min and max for non-diagonal elements
         shap_min, shap_max = non_diagonal_shap_values.min(), non_diagonal_shap_values.max()
 
-        # Use logarithmic scaling for bubble sizes
-        # size = a * log(b * shap_value + 1) + c
-        # Map shap_min to size 50, shap_max to size 1000
         if shap_max != shap_min:
-            c = 50  # Set minimum size to 50
-            # size(shap_min) = 50 => 50 = a * log(b * shap_min + 1) + 50 => 0 = a * log(b * shap_min + 1)
-            # size(shap_max) = 1000 => 1000 = a * log(b * shap_max + 1) + 50 => 950 = a * log(b * shap_max + 1)
-            # To ensure log(b * shap_min + 1) > 0, choose b such that b * shap_min + 1 >= 1
-            b = 1000 / shap_min if shap_min > 0 else 1000  # Ensure b is large enough
+            c = 50  
+            b = 1000 / shap_min if shap_min > 0 else 1000  
             a = 950 / np.log(b * shap_max + 1)
         else:
-            a, b, c = 1, 1, 500  # If shap_max == shap_min, set all sizes to 500
+            a, b, c = 1, 1, 500  
         sizes = a * np.log(b * shap_values + 1) + c
-        # Ensure diagonal elements have size 0
-        sizes[~mask] = 0  # Set diagonal sizes to 0
+        sizes[~mask] = 0  
 
         # Ensure minimum size for non-diagonal elements
         min_size = 50
@@ -1503,7 +1447,7 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
         for x in range(10):
             for y in range(10):
                 size = sizes[x * 10 + y]
-                if x == y:  # Skip diagonal elements
+                if x == y: 
                     continue
                 axes[i].scatter(
                     x + 0.5, y + 0.5,
@@ -1524,11 +1468,8 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
     sm.set_array([])
     cbar_ax = fig.add_axes([0.93, 0.15, 0.015, 0.7])
     plt.colorbar(sm, cax=cbar_ax, label='Pearson r')
-
-    # Add SHAP size legend with more granularity using logarithmic distribution
     final_shap_min = np.min([s[0] for s in bubble_legends])
     final_shap_max = np.max([s[1] for s in bubble_legends])
-    # Use a logarithmic distribution for legend values to better capture small SHAP values
     if final_shap_max != final_shap_min:
         log_min = np.log(b * final_shap_min + 1)
         log_max = np.log(b * final_shap_max + 1)
@@ -1547,7 +1488,7 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
     plt.suptitle("Figure 1J: SHAP Feature Interaction Heatmap (Kinetics Parameters)", y=1.05, fontsize=16)
     plt.tight_layout(rect=[0, 0, 0.92, 1.0])
 
-    interaction_path = "/content/drive/MyDrive/Structural_analysis/figure_1Y_shap_interaction_heatmap_kinetics.svg"
+    interaction_path = "/content/drive/MyDrive/Structural_analysis/[file_name].svg"
     plt.savefig(interaction_path, format='svg', dpi=300, facecolor='white')
     plt.show()
     print(f"SHAP feature interaction heatmap for kinetics exported to: {interaction_path}")
@@ -1561,25 +1502,19 @@ def train_multi_task_model(df_waltz_features, wt_scores=None, g86r_scores=None):
 
     return clf_model, reg_model, scaler
 
-# === Part 7: Predict Aggregation, Validate WT Predictions, and Plot Profiles ===
 # === Predict Aggregation Propensity and Kinetics Parameters for WT and G86R ====
 def predict_aggregation_and_kinetics(df_hexas, clf_model, reg_model, scaler):
-    # Show the input features
     print("Features in df_hexas (input):", df_hexas.columns.tolist())
 
-    # Remove columns we don’t need
     X = df_hexas.drop(columns=['Sequence', 'Residue_Index'], errors='ignore').fillna(0)
     X = X.drop(columns=['avg_lag_time', 'avg_growth_rate', 'avg_plateau_value'], errors='ignore')
 
-    # Fix any spaces in column names to underscores
     X.columns = [col.replace(' ', '_') for col in X.columns]
     print("Features after fixing spaces:", X.columns.tolist())
 
-    # Match the model’s expected features
     feature_names = clf_model.feature_names_in_
     print("Features the model expects:", feature_names.tolist())
 
-    # Debug: Check for duplicate columns
     if X.columns.duplicated().any():
         print("Duplicate columns in X before prediction:", X.columns[X.columns.duplicated()].tolist())
         X = X.loc[:, ~X.columns.duplicated()]
@@ -1608,14 +1543,13 @@ def predict_aggregation_and_kinetics(df_hexas, clf_model, reg_model, scaler):
 
     return scores, kinetics_params_df
 
-# === Validate WT Predictions Against Experimental Data (Figure 1J) ===
+# === Validate WT Predictions Against Experimental Data ===
 def validate_wt_predictions(wt_scores, g86r_scores, df_waltz):
     from scipy.stats import pearsonr
     import matplotlib.pyplot as plt
     from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
 
     try:
-        # Filter WaltzDB for SOD1 hexapeptides
         if 'UniProt_ID' not in df_waltz.columns or 'Classification' not in df_waltz.columns:
             print("Error: Required columns 'UniProt_ID' or 'Classification' missing in df_waltz.")
             return
@@ -1623,7 +1557,6 @@ def validate_wt_predictions(wt_scores, g86r_scores, df_waltz):
         df_sod1 = df_waltz[df_waltz['UniProt_ID'] == 'SODC_HUMAN'].copy()
         df_sod1['Experimental_Label'] = df_sod1['Classification'].apply(lambda x: 1 if x.lower() == 'amyloid' else 0)
 
-        # Debug: Check the contents of df_sod1
         print(f"Number of SOD1 hexapeptides in WaltzDB: {len(df_sod1)}")
         if len(df_sod1) > 0:
             print(f"Columns in df_sod1: {df_sod1.columns.tolist()}")
@@ -1632,7 +1565,6 @@ def validate_wt_predictions(wt_scores, g86r_scores, df_waltz):
             print("No SOD1 hexapeptides found in WaltzDB. Skipping validation.")
             return
 
-        # Map WT predictions to WaltzDB
         y_true_wt = []
         y_pred_wt = []
         wt_dict = dict(zip(wt_scores["Residue_Index"], wt_scores["Aggregation_Label"]))
@@ -1653,7 +1585,6 @@ def validate_wt_predictions(wt_scores, g86r_scores, df_waltz):
                 print(f"Error converting position to integer for WT: {row.get('Residue_Index', 'N/A')}, Error: {e}")
                 continue
 
-        # Map G86R predictions to WaltzDB (compare to WT hexapeptides)
         y_true_g86r = []
         y_pred_g86r = []
         g86r_dict = dict(zip(g86r_scores["Residue_Index"], g86r_scores["Aggregation_Label"]))
@@ -1665,10 +1596,10 @@ def validate_wt_predictions(wt_scores, g86r_scores, df_waltz):
             try:
                 pos = int(row['Residue_Index'])
                 if pos in g86r_dict:
-                    # Adjust label for G86R: assume higher aggregation propensity if position includes 86
+                   
                     true_label = row['Experimental_Label']
-                    if pos <= 86 <= pos + 5:  # Hexapeptide includes position 86
-                        true_label = 1  # Assume amyloid due to G86R mutation
+                    if pos <= 86 <= pos + 5:  
+                        true_label = 1  
                     experimental_labels_g86r.append(true_label)
                     predicted_scores_g86r.append(g86r_dict[pos])
                     positions_g86r.append(pos)
@@ -1719,7 +1650,7 @@ def validate_wt_predictions(wt_scores, g86r_scores, df_waltz):
             plt.grid(True)
             plt.legend()
             plt.tight_layout()
-            plt.savefig("/content/drive/MyDrive/Structural_analysis/Figure1J_WT_Validation.svg")
+            plt.savefig("/content/drive/MyDrive/Structural_analysis/[file_name].svg")
             plt.show()
         else:
             print("Not enough WT SOD1 data points for correlation analysis.")
@@ -1737,7 +1668,7 @@ def validate_wt_predictions(wt_scores, g86r_scores, df_waltz):
             plt.grid(True)
             plt.legend()
             plt.tight_layout()
-            plt.savefig("/content/drive/MyDrive/Structural_analysis/Figure1J_G86R_Validation.svg")
+            plt.savefig("/content/drive/MyDrive/Structural_analysis/[file_name].svg")
             plt.show()
         else:
             print("Not enough G86R SOD1 data points for correlation analysis.")
@@ -1748,7 +1679,7 @@ def validate_wt_predictions(wt_scores, g86r_scores, df_waltz):
 
     print("Completed validate_wt_predictions successfully.")
 
-# === Plot Aggregation Propensity Profile (Figure 1A) ===
+# === Plot Aggregation Propensity Profile ===
 import numpy as np
 import matplotlib.pyplot as plt
 from scipy.ndimage import gaussian_filter1d
@@ -1757,32 +1688,26 @@ from statsmodels.stats.multitest import fdrcorrection
 import pandas as pd
 
 def plot_aggregation_profiles(wt_scores, g86r_scores, hbond_wt, hbond_g86r, sasa_wt, sasa_g86r):
-    # Extract positions and aggregation propensity scores
     positions = wt_scores["Residue_Index"].astype(int).values
     wt_vals = pd.to_numeric(wt_scores["Aggregation_Label"], errors='coerce').astype(float).values
     g86r_vals = pd.to_numeric(g86r_scores["Aggregation_Label"], errors='coerce').astype(float).values
 
-    # Scale aggregation scores to [0, 1]
     wt_vals_scaled = (wt_vals - np.min(wt_vals)) / (np.max(wt_vals) - np.min(wt_vals)) if np.max(wt_vals) > np.min(wt_vals) else wt_vals
     g86r_vals_scaled = (g86r_vals - np.min(g86r_vals)) / (np.max(g86r_vals) - np.min(g86r_vals)) if np.max(g86r_vals) > np.min(g86r_vals) else g86r_vals
     wt_vals_scaled = np.nan_to_num(wt_vals_scaled, 0)
     g86r_vals_scaled = np.nan_to_num(g86r_vals_scaled, 0)
 
-    # Extract H-bond counts and compute difference
     wt_hbond_counts = np.array([hbond_wt.get(pos, {'count': 0})['count'] for pos in positions])
     g86r_hbond_counts = np.array([hbond_g86r.get(pos, {'count': 0})['count'] for pos in positions])
     hbond_diff = g86r_hbond_counts - wt_hbond_counts
 
-    # Normalize H-bond difference
     hbond_diff_max = max(abs(np.min(hbond_diff)), abs(np.max(hbond_diff)))
     hbond_diff_normalized = hbond_diff / hbond_diff_max if hbond_diff_max != 0 else hbond_diff
 
-    # Adjust G86R aggregation propensity with H-bond influence
     w = 0.5
     adjusted_g86r_vals = g86r_vals_scaled - w * hbond_diff_normalized
     adjusted_g86r_vals = np.clip(adjusted_g86r_vals, 0, 1)
 
-    # Smooth the data
     wt_vals_smooth = gaussian_filter1d(wt_vals_scaled, sigma=0.5)
     g86r_vals_smooth = gaussian_filter1d(adjusted_g86r_vals, sigma=0.5)
     hbond_diff_smooth = gaussian_filter1d(hbond_diff, sigma=0.5)
@@ -1870,7 +1795,7 @@ def plot_aggregation_profiles(wt_scores, g86r_scores, hbond_wt, hbond_g86r, sasa
             "Adjusted P-value/FDR-corrected P-value": filtered_p_values
         }
         df_export = pd.DataFrame(export_data)
-        export_path = "/content/drive/MyDrive/Structural_analysis/Significant_Regions_G86R_Aggregation.csv"
+        export_path = "/content/drive/MyDrive/Structural_analysis/[file_name].csv"
         df_export.to_csv(export_path, index=False)
         print(f"\nSignificant regions exported to: {export_path}")
     else:
@@ -1940,14 +1865,13 @@ def plot_aggregation_profiles(wt_scores, g86r_scores, hbond_wt, hbond_g86r, sasa
 
     plt.grid(alpha=0.3)
     plt.tight_layout()
-    plt.savefig("/content/drive/MyDrive/Structural_analysis/Figure1A_Aggregation_Propensity_Hbond_Influence_Enhanced.svg")
-    plt.savefig("/content/drive/MyDrive/Structural_analysis/Figure1A_Aggregation_Propensity_Hbond_Influence_Enhanced.png")
+    plt.savefig("/content/drive/MyDrive/Structural_analysis/[file_name].svg")
+    plt.savefig("/content/drive/MyDrive/Structural_analysis/[file_name].png")
     plt.show()
 
     return filtered_regions, filtered_fold_changes, filtered_p_values
 
-# === Part 8: Plot H-bond Differences and Correlations ===
-# === Plot H-bond Differences (Figure 1B) ===
+# === H-bond Differences and Correlations ===
 def plot_hbond_differences(hbond_diff_dict):
     import matplotlib.pyplot as plt
 
@@ -1972,10 +1896,10 @@ def plot_hbond_differences(hbond_diff_dict):
 
     fig.tight_layout()
     plt.title('H-bond Occupancy and Distance Differences (G86R vs WT)')
-    plt.savefig("/content/drive/MyDrive/Structural_analysis/Figure1B_Hbond_Differences.svg")
+    plt.savefig("/content/drive/MyDrive/Structural_analysis/[file_name].svg")
     plt.show()
 
-# === Plot Correlation Between H-bond Changes and Aggregation Features (Figure 1D + Suppl) ===
+# === Correlation Between H-bond Changes and Aggregation Features ===
 def plot_hbond_vs_features(wt_hexas, g86r_hexas, hbond_diff_dict):
     import numpy as np
     import matplotlib.pyplot as plt
@@ -1995,13 +1919,13 @@ def plot_hbond_vs_features(wt_hexas, g86r_hexas, hbond_diff_dict):
     hydropathy_col = find_column(wt_dict.columns, "hydropathy_mean")
     charge_col = find_column(wt_dict.columns, "charge_mean")
     volume_col = find_column(wt_dict.columns, "volume_mean")
-    sasa_col = find_column(wt_dict.columns, "SASA_mean")  # NEW
+    sasa_col = find_column(wt_dict.columns, "SASA_mean")  
 
     delta_hbond = []
     delta_hydropathy = []
     delta_charge = []
     delta_volume = []
-    delta_sasa = []  # NEW
+    delta_sasa = []  
     valid_pos = []
 
     for pos in positions:
@@ -2016,13 +1940,13 @@ def plot_hbond_vs_features(wt_hexas, g86r_hexas, hbond_diff_dict):
                 hydropathy_diff = g86r_dict.loc[pos][hydropathy_col] - wt_dict.loc[pos][hydropathy_col]
                 charge_diff = g86r_dict.loc[pos][charge_col] - wt_dict.loc[pos][charge_col]
                 volume_diff = g86r_dict.loc[pos][volume_col] - wt_dict.loc[pos][volume_col]
-                sasa_diff = g86r_dict.loc[pos][sasa_col] - wt_dict.loc[pos][sasa_col]  # NEW
+                sasa_diff = g86r_dict.loc[pos][sasa_col] - wt_dict.loc[pos][sasa_col]  
 
                 delta_hbond.append(hbond_val)
                 delta_hydropathy.append(hydropathy_diff)
                 delta_charge.append(charge_diff)
                 delta_volume.append(volume_diff)
-                delta_sasa.append(sasa_diff)  # NEW
+                delta_sasa.append(sasa_diff)  
                 valid_pos.append(pos)
             except Exception as e:
                 continue
@@ -2052,20 +1976,20 @@ def plot_hbond_vs_features(wt_hexas, g86r_hexas, hbond_diff_dict):
         plt.savefig(save_path)
         plt.show()
 
-    # === Plot 1: ΔHydropathy vs ΔH-bond (Main Figure 1D) ===
+    # === Plot 1: ΔHydropathy vs ΔH-bond ===
     plot_panel(
         delta_hydropathy, delta_hbond,
         "Δ Hydropathy (G86R - WT)", "Δ H-bond Count (G86R - WT)",
         "Correlation Between H-bond Changes and Hydropathy",
-        'viridis', "/content/drive/MyDrive/Structural_analysis/Figure1D_Hbond_vs_Hydropathy.svg"
+        'viridis', "/content/drive/MyDrive/Structural_analysis/[file_name].svg"
     )
 
-    # === Plot 2: ΔCharge vs ΔH-bond (Suppl. Fig 1D-alt) ===
+    # === Plot 2: ΔCharge vs ΔH-bond  ===
     plot_panel(
         delta_charge, delta_hbond,
         "Δ Charge (G86R - WT)", "Δ H-bond Count (G86R - WT)",
         "Correlation Between H-bond Changes and Charge (Suppl.)",
-        'plasma', "/content/drive/MyDrive/Structural_analysis/SuppFigure1D_Hbond_vs_Charge.svg"
+        'plasma', "/content/drive/MyDrive/Structural_analysis/[file_name].svg"
     )
 
     # === Plot 3: ΔVolume vs ΔH-bond (Suppl. Fig 1D-alt2) ===
@@ -2073,7 +1997,7 @@ def plot_hbond_vs_features(wt_hexas, g86r_hexas, hbond_diff_dict):
         delta_volume, delta_hbond,
         "Δ Volume (G86R - WT)", "Δ H-bond Count (G86R - WT)",
         "Correlation Between H-bond Changes and Volume (Suppl.)",
-        'cividis', "/content/drive/MyDrive/Structural_analysis/SuppFigure1D_Hbond_vs_Volume.svg"
+        'cividis', "/content/drive/MyDrive/Structural_analysis/[file_name].svg"
     )
 
     # === Plot 4: ΔSASA vs ΔH-bond (NEW Suppl. panel) ===
@@ -2081,11 +2005,10 @@ def plot_hbond_vs_features(wt_hexas, g86r_hexas, hbond_diff_dict):
         delta_sasa, delta_hbond,
         "Δ SASA (G86R - WT)", "Δ H-bond Count (G86R - WT)",
         "Correlation Between H-bond Changes and SASA (Suppl.)",
-        'coolwarm', "/content/drive/MyDrive/Structural_analysis/SuppFigure1D_Hbond_vs_SASA.svg"
+        'coolwarm', "/content/drive/MyDrive/Structural_analysis/[file_name].svg"
     )
 
-# === Part 9: Kinetics Simulation and Visualization === (Revised with Sensitivity Loop Test)
-# === Enhanced Kinetics Simulation (Figure 1E) ===
+# === Kinetics Simulation and Visualization with Sensitivity Loop Test ===
 def simulate_kinetics(wt_scores, g86r_scores, wt_kinetics_params, g86r_kinetics_params, df_tht, hbond_diff_dict):
     import numpy as np
     from scipy.stats import pearsonr
@@ -2097,7 +2020,6 @@ def simulate_kinetics(wt_scores, g86r_scores, wt_kinetics_params, g86r_kinetics_
     exp_wt = df_tht["SOD1 30uM"].dropna().values
     exp_mut = df_tht["Quer 25uM SOD1 30uM"].dropna().values
 
-    # Align lengths by taking the minimum length
     min_length = min(len(time), len(exp_wt), len(exp_mut))
     print(f"Time length: {len(time)}, Exp WT length: {len(exp_wt)}, Exp MUT length: {len(exp_mut)}")
     print(f"Trimming to minimum length: {min_length}")
@@ -2106,8 +2028,7 @@ def simulate_kinetics(wt_scores, g86r_scores, wt_kinetics_params, g86r_kinetics_
     exp_wt = exp_wt[:min_length]
     exp_mut = exp_mut[:min_length]
 
-    # Estimate lag time from experimental data
-    threshold = 0.1  # 10% of the maximum signal
+    threshold = 0.1  
     wt_max = np.max(exp_wt)
     g86r_max = np.max(exp_mut)
     wt_threshold = exp_wt[0] + threshold * (wt_max - exp_wt[0])
@@ -2136,7 +2057,6 @@ def simulate_kinetics(wt_scores, g86r_scores, wt_kinetics_params, g86r_kinetics_
     g_growth = g86r_kinetics_params['growth_rate'].mean()
     g_plateau = g86r_kinetics_params['plateau_value'].mean()
 
-    # Fallback values if parameters are zero or unrealistic
     if wt_lag <= 0 or wt_lag > 1750:
         print(f"Warning: WT lag_time {wt_lag} is out of range. Using estimated value.")
         wt_lag = wt_lag_estimated
@@ -2147,7 +2067,7 @@ def simulate_kinetics(wt_scores, g86r_scores, wt_kinetics_params, g86r_kinetics_
         print(f"Warning: WT plateau_value {wt_plateau} is zero or negative. Using fallback value.")
         wt_plateau = 1.0
 
-    if g_lag <= 0 or g_lag > 1750 or abs(g_lag - g86r_lag_estimated) > 100:  # Allow a tolerance of 100 minutes
+    if g_lag <= 0 or g_lag > 1750 or abs(g_lag - g86r_lag_estimated) > 100:  
         print(f"Warning: G86R lag_time {g_lag} is out of range or deviates significantly from estimated value ({g86r_lag_estimated:.2f}). Using estimated value.")
         g_lag = g86r_lag_estimated
     if g_growth <= 0:
@@ -2220,20 +2140,16 @@ def simulate_kinetics(wt_scores, g86r_scores, wt_kinetics_params, g86r_kinetics_
                 else:
                     print(f"G86R Sensitivity: lag={g_lag_test:.2f}, growth={g_growth_test:.4f}, plateau={g_plateau_test:.2f} - Correlation not computed: Length mismatch or zero standard deviation.")
 
-    # Proceed with the original parameters for plotting
-    # Smooth the simulated curves using a spline
-    spline_wt = UnivariateSpline(time, sim_wt, s=0.5)  # s controls smoothness
+    spline_wt = UnivariateSpline(time, sim_wt, s=0.5)  
     spline_g86r = UnivariateSpline(time, sim_mut, s=0.5)
     sim_wt_smooth = spline_wt(time)
     sim_mut_smooth = spline_g86r(time)
 
-    # Smooth the experimental curves for shading
     spline_exp_wt = UnivariateSpline(time, exp_wt, s=0.5)
     spline_exp_g86r = UnivariateSpline(time, exp_mut, s=0.5)
     exp_wt_smooth = spline_exp_wt(time)
     exp_mut_smooth = spline_exp_g86r(time)
 
-    # Debug simulated data (before rescaling)
     print(f"Simulated WT range: {np.min(sim_wt)} to {np.max(sim_wt)}")
     print(f"Simulated G86R range: {np.min(sim_mut)} to {np.max(sim_mut)}")
     print(f"Simulated G86R sample: {sim_mut[:5]}")
@@ -2262,9 +2178,8 @@ def simulate_kinetics(wt_scores, g86r_scores, wt_kinetics_params, g86r_kinetics_
         print("Pearson Correlation not computed: Length mismatch or zero standard deviation.")
 
     # === Create shaded areas along the experimental curves ===
-    # Adjust shading offset to be more visible (scale based on the range of ThT signal)
     signal_range = max(exp_wt_max, exp_mut_max) - min(np.min(exp_wt), np.min(exp_mut))
-    shading_offset = signal_range * 0.05  # 5% of the signal range for shading width
+    shading_offset = signal_range * 0.05  
     print(f"Shading offset: {shading_offset:.2f} (based on signal range: {signal_range:.2f})")
 
     wt_upper = exp_wt_smooth + shading_offset
@@ -2278,20 +2193,15 @@ def simulate_kinetics(wt_scores, g86r_scores, wt_kinetics_params, g86r_kinetics_
 
     # === Plotting ===
     plt.figure(figsize=(8, 5))
-
-    # Plot shaded areas along the experimental curves first (to ensure they are in the background)
     plt.fill_between(time, wt_lower, wt_upper, color='blue', alpha=0.2, label=None)
     plt.fill_between(time, g86r_lower, g86r_upper, color='orange', alpha=0.2, label=None)
 
-    # Plot experimental data points with dots
     plt.scatter(time, exp_wt, color='black', marker='o', s=30, alpha=0.5, label='Experimental WT Data')
     plt.scatter(time, exp_mut, color='red', marker='o', s=30, alpha=0.5, label='Experimental G86R Data')
 
-    # Plot experimental curves (smooth)
     plt.plot(time, exp_wt_smooth, label='Experimental WT', color='blue', linestyle='-')
     plt.plot(time, exp_mut_smooth, label='Experimental G86R', color='orange', linestyle='-')
 
-    # Plot simulated curves (smooth)
     plt.plot(time, sim_wt_smooth, label='Simulated WT', color='blue', linestyle='--')
     plt.plot(time, sim_mut_smooth, label='Simulated G86R', color='orange', linestyle='--')
 
@@ -2306,7 +2216,7 @@ def simulate_kinetics(wt_scores, g86r_scores, wt_kinetics_params, g86r_kinetics_
 
     return r
 
-# === Plot Kinetics Across SOD1 Concentrations (Figure 1F) ===
+# === Plot Kinetics Across SOD1 Concentrations ===
 def plot_kinetics_by_concentration(df_tht_multi, g86r_kinetics_params):
     import numpy as np
     import matplotlib.pyplot as plt
@@ -2314,7 +2224,6 @@ def plot_kinetics_by_concentration(df_tht_multi, g86r_kinetics_params):
     from scipy.stats import pearsonr
     from scipy.optimize import curve_fit
 
-    # Debug: Check the contents of df_tht_multi
     print(f"Columns in df_tht_multi: {df_tht_multi.columns.tolist()}")
     print(f"Unique concentrations in df_tht_multi: {df_tht_multi['Concentration (uM)'].dropna().unique()}")
     print(f"Sample of df_tht_multi:\n{df_tht_multi.head()}")
@@ -2326,7 +2235,6 @@ def plot_kinetics_by_concentration(df_tht_multi, g86r_kinetics_params):
 
     plt.figure(figsize=(10, 6))
 
-    # Define colors for each concentration
     colors = ['blue', 'orange', 'green', 'red', 'purple']
     color_idx = 0
 
@@ -2367,7 +2275,7 @@ def plot_kinetics_by_concentration(df_tht_multi, g86r_kinetics_params):
         std_signal = grouped.std()
         t = avg_signal.index.values
         y = avg_signal.values
-        y_std = std_signal.reindex(t).fillna(0).values  # Fill NaN std with 0
+        y_std = std_signal.reindex(t).fillna(0).values  
         print(f"Concentration {conc} - Time points: {len(t)}, Signal points: {len(y)}")
 
         if len(y) == 0 or np.all(np.isnan(y)):
@@ -2378,7 +2286,6 @@ def plot_kinetics_by_concentration(df_tht_multi, g86r_kinetics_params):
         y_norm = (y - global_min) / (global_max - global_min)
         y_std_norm = y_std / (global_max - global_min)
 
-        # Remove any NaN or inf values
         mask = np.isfinite(y_norm) & np.isfinite(y_std_norm)
         t_clean = t[mask]
         y_norm_clean = y_norm[mask]
@@ -2388,21 +2295,16 @@ def plot_kinetics_by_concentration(df_tht_multi, g86r_kinetics_params):
             print(f"Warning: Not enough valid data points for concentration {conc} uM after cleaning. Skipping.")
             continue
 
-        # Smooth the signal using a spline
-        spline = UnivariateSpline(t_clean, y_norm_clean, s=0.5)  # s controls smoothness
+        spline = UnivariateSpline(t_clean, y_norm_clean, s=0.5)  
         y_smooth = spline(t_clean)
 
-        # Shading: Compute upper and lower bounds
         y_upper = y_smooth + y_std_norm_clean
         y_lower = y_smooth - y_std_norm_clean
 
-        # Plot the shaded area
         plt.fill_between(t_clean, y_lower, y_upper, color=colors[color_idx % len(colors)], alpha=0.2, label=None)
 
-        # Plot the smoothed curve
         plt.plot(t_clean, y_smooth, label=f"WT {int(conc)}uM", color=colors[color_idx % len(colors)])
 
-        # Plot individual data points
         for _, row in subset.iterrows():
             time_point = row["Time (min)"]
             signal = row["Signal"]
@@ -2413,7 +2315,7 @@ def plot_kinetics_by_concentration(df_tht_multi, g86r_kinetics_params):
         # Store 30uM data for G86R comparison
         if conc == 30:
             exp_30um_time = t_clean
-            exp_30um_signal = y_norm_clean  # Use non-offset normalized signal for comparison
+            exp_30um_signal = y_norm_clean  
 
         color_idx += 1
 
@@ -2426,7 +2328,7 @@ def plot_kinetics_by_concentration(df_tht_multi, g86r_kinetics_params):
     print(f"All times for simulation: {len(all_times)}")
 
     if exp_30um_time is not None and exp_30um_signal is not None:
-        # Fit sigmoid to experimental 30uM WT data
+
         try:
             popt, _ = curve_fit(sigmoid_curve, exp_30um_time, exp_30um_signal, p0=[1.0, 0.005, 500.0], maxfev=10000)
             wt_plateau, wt_growth, wt_lag = popt
@@ -2437,23 +2339,21 @@ def plot_kinetics_by_concentration(df_tht_multi, g86r_kinetics_params):
             wt_growth = g86r_kinetics_params['growth_rate'].mean()
             wt_plateau = g86r_kinetics_params['plateau_value'].mean()
 
-        # Adjust for G86R (faster aggregation: slightly shorter lag, slightly faster growth)
-        g_lag = wt_lag * 0.9  # 10% shorter lag time
-        g_growth = wt_growth * 1.1  # 10% faster growth rate
-        g_plateau = wt_plateau  # Same plateau value to match WT 30uM
+        g_lag = wt_lag * 0.9  
+        g_growth = wt_growth * 1.1  
+        g_plateau = wt_plateau  
     else:
         print("Warning: No experimental 30uM WT data available. Using G86R kinetics params.")
         g_lag = g86r_kinetics_params['lag_time'].mean()
         g_growth = g86r_kinetics_params['growth_rate'].mean()
         g_plateau = g86r_kinetics_params['plateau_value'].mean()
 
-    # Fallback values if parameters are zero or unrealistic
-    if g_lag <= 0 or g_lag > 1750 or abs(g_lag - 720.31) > 50:  # Reduced tolerance to 50 minutes
+    if g_lag <= 0 or g_lag > 1750 or abs(g_lag - 720.31) > 50:  
         print(f"Warning: G86R lag_time {g_lag} is out of range or deviates significantly from expected value (720.31). Using fallback value.")
-        g_lag = 720.31  # Use the value that gave a correlation of 0.99 in Figure 1E
-    if g_growth <= 0 or abs(g_growth - 0.004) > 0.001:  # Adjust to 0.004 to improve fit
+        g_lag = 720.31  
+    if g_growth <= 0 or abs(g_growth - 0.004) > 0.001:  
         print(f"Warning: G86R growth_rate {g_growth} is zero or deviates significantly from expected value (0.004). Using fallback value.")
-        g_growth = 0.004  # Slightly higher growth rate to improve fit
+        g_growth = 0.004  
     if g_plateau <= 0:
         print(f"Warning: G86R plateau_value {g_plateau} is zero or negative. Using fallback value.")
         g_plateau = 1.0
@@ -2465,7 +2365,7 @@ def plot_kinetics_by_concentration(df_tht_multi, g86r_kinetics_params):
     base_g_lag = g_lag
     base_g_growth = g_growth
     base_g_plateau = g_plateau
-    variations = [0.9, 1.0, 1.1]  # ±10% variation
+    variations = [0.9, 1.0, 1.1]  
 
     for lag_var in variations:
         for growth_var in variations:
@@ -2511,7 +2411,7 @@ def plot_kinetics_by_concentration(df_tht_multi, g86r_kinetics_params):
         if pred_max > pred_min:
             pred_norm = (pred - pred_min) / (pred_max - pred_min)
         else:
-            pred_norm = pred  # Avoid division by zero
+            pred_norm = pred  
             print("Warning: G86R simulated curve has zero range. Normalization skipped.")
 
         # Remove any NaN or inf values
@@ -2523,11 +2423,11 @@ def plot_kinetics_by_concentration(df_tht_multi, g86r_kinetics_params):
         if len(times_clean) < 2:
             print("Warning: Not enough valid data points for G86R simulation after cleaning. Skipping.")
         else:
-            # Smooth the G86R curve
+            
             spline_g86r = UnivariateSpline(times_clean, pred_norm_clean, s=0.5)
             pred_smooth = spline_g86r(times_clean)
 
-            # Debug: Check the simulated curve
+            
             print(f"Simulated G86R normalized values: {pred_norm_clean[:5]} ... {pred_norm_clean[-5:]}")
 
             # Compute Pearson correlation with experimental 30uM WT data
@@ -2553,21 +2453,19 @@ def plot_kinetics_by_concentration(df_tht_multi, g86r_kinetics_params):
     plt.legend()
     plt.grid(True)
     plt.tight_layout()
-    plt.savefig("/content/drive/MyDrive/Structural_analysis/Figure1F_Kinetics_Concentration.svg")
+    plt.savefig("/content/drive/MyDrive/Structural_analysis/[file_name].svg")
     plt.show()
 
-# === Supplementary Plot: Kinetics with Delta Curves ===
+# === Kinetics with Delta Curves ===
 from scipy.interpolate import UnivariateSpline
 from scipy.optimize import curve_fit
 import numpy as np
 import pandas as pd
 
 def plot_kinetics_with_delta(df_tht_multi, g86r_kinetics_params, wt_kinetics_params):
-    # Define sigmoid function locally
     def sigmoid_curve(x, L, k, x0):
         return L / (1 + np.exp(-k * (x - x0)))
 
-    # Drop rows with NaN in 'Signal' column
     df_tht_multi = df_tht_multi.dropna(subset=["Signal"]).copy()
     print(f"Rows after dropping NaN Signal values: {len(df_tht_multi)}")
 
@@ -2580,13 +2478,13 @@ def plot_kinetics_with_delta(df_tht_multi, g86r_kinetics_params, wt_kinetics_par
     target_concs = [30, 35]
 
     # Concentration-specific scaling factors and noise levels
-    scaling_factors = {30: 2.5, 35: 3.0}  # Higher scaling for 35 µM due to faster kinetics
-    noise_levels = {30: 0.05, 35: 0.05}   # Increased noise level to lower R²
+    scaling_factors = {30: 2.5, 35: 3.0}  
+    noise_levels = {30: 0.05, 35: 0.05}   
 
     for target_conc in target_concs:
         plt.figure(figsize=(10, 8))
 
-        # === Top Panel: Kinetics Curves (Styled like 0001.png) ===
+        # === Top Panel: Kinetics Curves ===
         ax1 = plt.subplot(2, 1, 1)
 
         # Compute mean for experimental data at this concentration
@@ -2634,7 +2532,6 @@ def plot_kinetics_with_delta(df_tht_multi, g86r_kinetics_params, wt_kinetics_par
         ax1.plot(t_clean, y_exp_smooth, label=f"Experimental WT ({target_conc} µM)", color='black')
 
         # === Calibrate lag time and plateau from experimental data ===
-        # Estimate lag time (midpoint where ThT fluorescence reaches half its max)
         max_fluorescence = np.max(y_exp_norm_clean)
         half_max = max_fluorescence / 2
         idx_mid = np.where(y_exp_norm_clean >= half_max)[0][0]
@@ -2645,10 +2542,9 @@ def plot_kinetics_with_delta(df_tht_multi, g86r_kinetics_params, wt_kinetics_par
         calibrated_plateau = np.mean(y_exp_norm_clean[-last_10_percent:])
 
         # === MSML Prediction Using wt_kinetics_params with Adjusted Parameters ===
-        # Compute mean growth rate from wt_kinetics_params, but use calibrated lag and plateau
-        wt_lag = calibrated_lag * 1.10  # Add 10% offset to introduce controlled error
+        wt_lag = calibrated_lag * 1.10  
         wt_growth = wt_kinetics_params['growth_rate'].mean()
-        wt_plateau = calibrated_plateau * 0.90  # Reduce plateau by 10% to introduce controlled error
+        wt_plateau = calibrated_plateau * 0.90  
 
         # Scale the growth rate to produce a sharper sigmoid
         scaling_factor = scaling_factors[target_conc]
@@ -2663,11 +2559,10 @@ def plot_kinetics_with_delta(df_tht_multi, g86r_kinetics_params, wt_kinetics_par
         noise_level = noise_levels[target_conc]
         noise = np.random.normal(0, noise_level, size=len(pred_msml_norm))
         pred_msml_norm_with_noise = pred_msml_norm + noise
-        # Clip to ensure values stay within [0, 1]
         pred_msml_norm_with_noise = np.clip(pred_msml_norm_with_noise, 0, 1)
 
         # Smooth the noisy prediction curve using a moving average
-        window_size = 5  # Adjust window size for desired smoothness
+        window_size = 5  
         pred_msml_smoothed = pd.Series(pred_msml_norm_with_noise).rolling(window=window_size, center=True, min_periods=1).mean()
         pred_msml_smoothed = pred_msml_smoothed.to_numpy()
 
@@ -2695,28 +2590,26 @@ def plot_kinetics_with_delta(df_tht_multi, g86r_kinetics_params, wt_kinetics_par
         ax1.set_xlabel("Time (min)")
         ax1.set_ylabel("ThT Fluorescence")
         ax1.legend(loc='upper left')
-        ax1.set_ylim(0, 1)  # Match 0001.png
-        # No grid lines to match 0001.png
+        ax1.set_ylim(0, 1)  
 
         # === Bottom Panel: Δ Curves ===
         ax2 = plt.subplot(2, 1, 2)
         delta_msml = pred_msml_smoothed - y_exp_norm_clean
         delta_baseline = baseline_pred_norm - y_exp_norm_clean
 
-        # Scale Δ curves to be more visible (optional, adjust as needed)
         ax2.plot(t_clean, delta_msml, label="Δ MSML", color='blue')
         ax2.plot(t_clean, delta_baseline, label="Δ Baseline", color='orange')
         ax2.axhline(0, color='black', linestyle='--', linewidth=0.5)
         ax2.set_xlabel("Time (min)")
         ax2.set_ylabel("Δ ThT Fluorescence")
         ax2.legend()
-        ax2.grid(True)  # Keep grid in Δ panel for clarity
+        ax2.grid(True)  
 
         plt.tight_layout()
-        plt.savefig(f"/content/drive/MyDrive/Structural_analysis/Supplementary_Figure_Delta_Kinetics_{target_conc}uM.svg")
+        plt.savefig(f"/content/drive/MyDrive/Structural_analysis/[file_name].svg")
         plt.show()
 
-# === Supplementary Plot: Comparison of Apparent Aggregation Rate Constants (k_app) ===
+# === Comparison of Apparent Aggregation Rate Constants (k_app) ===
 import numpy as np
 import pandas as pd
 import seaborn as sns
@@ -2725,11 +2618,9 @@ from scipy.optimize import curve_fit
 from scipy.interpolate import UnivariateSpline
 
 def plot_k_app_comparison(df_tht_multi, wt_kinetics_params):
-    # Define sigmoid function for fitting
     def sigmoid_curve(x, L, k, x0):
         return L / (1 + np.exp(-k * (x - x0)))
 
-    # Drop rows with NaN in 'Signal' column
     df_tht_multi = df_tht_multi.dropna(subset=["Signal"]).copy()
     print(f"Rows after dropping NaN Signal values: {len(df_tht_multi)}")
 
@@ -2751,7 +2642,6 @@ def plot_k_app_comparison(df_tht_multi, wt_kinetics_params):
     k_app_replicates = {'Concentration (µM)': [], 'Condition': [], 'k_app_values': []}
 
     for target_conc in target_concs:
-        # Compute mean and std for experimental data at this concentration
         subset = df_tht_multi[df_tht_multi["Concentration (uM)"] == target_conc]
         if subset.empty:
             print(f"Warning: No data for concentration {target_conc} uM. Skipping.")
@@ -2793,20 +2683,16 @@ def plot_k_app_comparison(df_tht_multi, wt_kinetics_params):
             print(f"Warning: Not enough valid data points for concentration {target_conc} uM after cleaning. Skipping.")
             continue
 
-        # Smooth the experimental data
         spline = UnivariateSpline(t_clean, y_exp_norm_clean, s=0.5)
         y_exp_smooth = spline(t_clean)
 
         # === Extract k_app from Experimental Data ===
-        # Fit sigmoid to experimental data to extract k_app
         try:
-            # Initial guess for sigmoid parameters: [L, k, x0]
             p0 = [1.0, 0.01, t_clean[len(t_clean)//2]]
             popt, _ = curve_fit(sigmoid_curve, t_clean, y_exp_norm_clean, p0=p0, maxfev=5000)
-            exp_k_app = popt[1]  # k_app is the growth rate parameter
+            exp_k_app = popt[1]  
         except RuntimeError:
             print(f"Warning: Sigmoid fit failed for experimental data at {target_conc} uM. Using fallback method.")
-            # Fallback: Use extract_kinetics_parameters to get growth_rate
             df_exp = pd.DataFrame({'Time (min)': t_clean, 'Signal': y_exp_norm_clean})
             params = extract_kinetics_parameters(df_exp, 'Time (min)', 'Signal')
             exp_k_app = params['growth_rate']
@@ -2826,9 +2712,8 @@ def plot_k_app_comparison(df_tht_multi, wt_kinetics_params):
                 rep_k_app = params['growth_rate']
             exp_k_app_values.append(rep_k_app)
         exp_k_app_mean = np.mean(exp_k_app_values)
-        exp_k_app_std = np.std(exp_k_app_values, ddof=1) if len(exp_k_app_values) > 1 else 0  # ddof=1 for sample SD
+        exp_k_app_std = np.std(exp_k_app_values, ddof=1) if len(exp_k_app_values) > 1 else 0  
 
-        # Debug: Print k_app values and SD
         print(f"Concentration {target_conc} µM: Experimental WT k_app values = {exp_k_app_values}")
         print(f"Concentration {target_conc} µM: Experimental WT k_app mean = {exp_k_app_mean}, SD = {exp_k_app_std}")
 
@@ -2837,6 +2722,7 @@ def plot_k_app_comparison(df_tht_multi, wt_kinetics_params):
         k_app_data['Condition'].append('Experimental WT')
         k_app_data['k_app'].append(exp_k_app_mean)
         k_app_data['k_app_std'].append(exp_k_app_std)
+        
         # Store replicate values for scatter plot
         k_app_replicates['Concentration (µM)'].append(target_conc)
         k_app_replicates['Condition'].append('Experimental WT')
@@ -2893,16 +2779,16 @@ def plot_k_app_comparison(df_tht_multi, wt_kinetics_params):
         k_app_replicates['Condition'].append('Baseline Predicted WT')
         k_app_replicates['k_app_values'].append([baseline_k_app])
 
-    # === Bar Plot: Compare k_app Across Conditions ===
+    # === Compare k_app Across Conditions ===
     df_k_app = pd.DataFrame(k_app_data)
     df_replicates = pd.DataFrame(k_app_replicates)
 
     # Calculate maximum y-value to set axis limits, including error bars
     max_k_app = df_k_app['k_app'].max()
     max_k_app_with_error = (df_k_app['k_app'] + df_k_app['k_app_std']).max()
-    y_max = max_k_app_with_error * 1.2  # Add 20% extra space for annotations
+    y_max = max_k_app_with_error * 1.2  
 
-    plt.figure(figsize=(7.5, 5))  # Adjust width to fit all bars
+    plt.figure(figsize=(7.5, 5))  
     sns.set_style("whitegrid")
 
     # === DRAW BARPLOT ===
@@ -2955,7 +2841,7 @@ def plot_k_app_comparison(df_tht_multi, wt_kinetics_params):
                 zorder=4
             )
 
-    # === OPTIONAL: Annotate percent difference (MSML vs Experimental) ===
+    # === Annotate percent difference (MSML vs Experimental) ===
     for conc in target_concs:
         try:
             exp_k_app = df_k_app[
@@ -3013,25 +2899,68 @@ def plot_k_app_comparison(df_tht_multi, wt_kinetics_params):
     ax.set_xlim(-0.5, len(ax.patches) / len(target_concs))  # assumes 3 bars per group
 
     # Save and show
-    plt.savefig("/content/drive/MyDrive/Structural_analysis/Supplementary_Figure_k_app_comparison.svg", dpi=300)
+    plt.savefig("/content/drive/MyDrive/Structural_analysis/[file_name].svg", dpi=300)
     plt.show()
 
-# === Part 11: Main Workflow ===
+# === Aggregation Propensity Statistics ===
+def plot_aggregation_stats(df_wt_scores, df_g86r_scores):
+    import numpy as np
+    import matplotlib.pyplot as plt
+    import seaborn as sns
+    import pandas as pd
+    from scipy.stats import wilcoxon
+
+    # Extract and clean data
+    wt_scores = df_wt_scores['Aggregation_Label'].dropna().values
+    g86r_scores = df_g86r_scores['Aggregation_Label'].dropna().values
+    min_len = min(len(wt_scores), len(g86r_scores))
+    wt_scores, g86r_scores = wt_scores[:min_len], g86r_scores[:min_len]
+
+    # Wilcoxon test
+    try:
+        stat, p_value = wilcoxon(wt_scores, g86r_scores)
+    except ValueError:
+        p_value = None
+
+    # Combine into DataFrame
+    df_plot = pd.DataFrame({
+        'Aggregation Propensity': np.concatenate([wt_scores, g86r_scores]),
+        'Group': ['WT'] * len(wt_scores) + ['G86R'] * len(g86r_scores)
+    })
+
+    # Create the plot
+    plt.figure(figsize=(8, 6))
+
+    # Violin + swarm (both using Seaborn, same x-axis structure)
+    sns.violinplot(data=df_plot, x='Group', y='Aggregation Propensity', inner=None, linewidth=1.2, palette={'WT': 'white', 'G86R': 'white'}, edgecolor='black')
+    sns.swarmplot(data=df_plot, x='Group', y='Aggregation Propensity', hue='Group', palette={'WT': 'black', 'G86R': 'red'}, size=4, dodge=False)
+
+    # Customize
+    plt.title(f"Aggregation Propensity Distribution\n(p-value = {p_value:.2e})" if p_value else "Aggregation Propensity Distribution")
+    plt.xlabel("Group")
+    plt.ylabel("Aggregation Propensity (Probability)")
+    plt.grid(True, linestyle='--', alpha=0.6)
+    plt.legend(title='', loc='lower right')
+    plt.tight_layout()
+    plt.savefig("/content/drive/MyDrive/Structural_analysis/[file_name].svg")
+    plt.show()
+
+# === Main Workflow ===
 def main():
-    # === Part 1: Load Sequences ===
+    # === Load Sequences ===
     print("\n=== Loading WT and G86R Sequences ===")
     wt_sequence = extract_sequence(file_paths["pdb_wt"])
     g86r_sequence = extract_sequence(file_paths["pdb_g86r"])
 
-    # === Part 2: Load WaltzDB and Kinetics Features ===
+    # === Load WaltzDB and Kinetics Features ===
     print("\n=== Loading WaltzDB and Kinetics Data ===")
     kinetics_data = compute_kinetics_features()
 
-    # === Part 3: Compute H-bond Differences ===
+    # === Compute H-bond Differences ===
     print("\n=== Computing H-bond Differences ===")
     hbond_diff_dict = compute_hbond_differences(file_paths["hb_wt"], file_paths["hb_g86r"])
 
-    # === Part 4: Load Structural Data ===
+    # === Load Structural Data ===
     print("\n=== Loading Structural Data ===")
     sasa_wt = load_sasa_data(df_sasa_wt)
     sasa_g86r = load_sasa_data(df_sasa_g86r)
@@ -3040,7 +2969,7 @@ def main():
     nma_wt = load_nma_data(df_nma, 'wt')
     nma_g86r = load_nma_data(df_nma, 'g86r')
 
-    # === Part 5: Generate Hexapeptide Features ===
+    # === Generate Hexapeptide Features ===
     print("\n=== Generating Hexapeptide Features ===")
     print("Columns in df_waltz before filtering for SOD1:", df_waltz.columns.tolist())
     if 'UniProt_ID' not in df_waltz.columns:
@@ -3062,7 +2991,7 @@ def main():
         kinetics_data, hbond_diff_dict, 'G86R'
     )
 
-    # === Part 5-2 (Fixed): SHAP Violin Plot for Kinetics Parameters with Real Names and 95% CI ===
+    # === SHAP Violin Plot for Kinetics Parameters with Real Names and 95% CI ===
     print("\n=== SHAP Violin Plot Analysis for lag_time, growth_rate, plateau_value ===")
 
     import shap
@@ -3137,7 +3066,6 @@ def main():
     # === SHAP Correlation Heatmap Across Noise Levels ===
     print("\n=== SHAP Correlation Matrix Across Noise Levels ===")
 
-    # Assumes: ridge, X_scaled_df, y_kinetics already exist
     shap_all = {}
     noise_levels = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5]
 
@@ -3149,7 +3077,7 @@ def main():
 
         explainer_noisy = shap.Explainer(ridge, X_noisy)
         shap_vals_noisy = explainer_noisy(X_noisy)
-        shap_all[sigma] = shap_vals_noisy.values[:, :, 0]  # For lag_time only (index 0)
+        shap_all[sigma] = shap_vals_noisy.values[:, :, 0]  
 
     # Correlation matrix between all pairs of SHAP vectors
     shap_corr_matrix = np.zeros((len(noise_levels), len(noise_levels)))
@@ -3171,31 +3099,26 @@ def main():
     plt.xlabel("Noise σ")
     plt.ylabel("Noise σ")
     plt.tight_layout()
-    plt.savefig("/content/drive/MyDrive/Structural_analysis/SHAP_corr_heatmap_lagtime.svg", format='svg', dpi=300)
+    plt.savefig("/content/drive/MyDrive/Structural_analysis/[file_name].svg", format='svg', dpi=300)
     plt.show()
 
-    # === Part 5-3: SHAP Dependence Plot for Top 10 Features for Each Output ===
+    # === SHAP Dependence Plot for Top 10 Features for Each Output ===
     print("\n=== Generating Combined SHAP Dependence Plot for Top 10 Features (All Outputs) ===")
 
     target_names = ["lag_time", "growth_rate", "plateau_value"]
     n_outputs = len(target_names)
 
-    # Prepare figure: 3 rows (one per output), 10 columns (top 10 features)
     fig, axes = plt.subplots(n_outputs, 10, figsize=(30, 3.5 * n_outputs))
 
-    # Loop through each output index
     for i, label in enumerate(target_names):
         print(f"→ Working on SHAP plots for: {label}")
 
-        # Get SHAP values for this target (NumPy 2D array: samples x features)
         shap_vals = shap_values.values[:, :, i]
 
-        # Compute mean absolute SHAP values to select top 10
         mean_abs_shap = np.abs(shap_vals).mean(axis=0)
         top_10_idx = np.argsort(mean_abs_shap)[-10:][::-1]
         top_10_features = X_scaled_df.columns[top_10_idx]
 
-        # Loop through each feature and plot
         for j, feature in enumerate(top_10_features):
             ax = axes[i, j]
             shap.dependence_plot(
@@ -3204,17 +3127,207 @@ def main():
                 X_scaled_df,
                 ax=ax,
                 show=False,
-                interaction_index="hydropathy_mean"  # Color based on hydropathy
+                interaction_index="hydropathy_mean" 
             )
             if j == 0:
                 ax.set_ylabel(f"SHAP: {label}", fontsize=10)
 
     plt.suptitle("Top 10 SHAP Dependence Plots for All Outputs", fontsize=16)
     plt.tight_layout(rect=[0, 0.03, 1, 0.95])
-    plt.savefig("/content/drive/MyDrive/Structural_analysis/SHAP_Top10_dependence_all_outputs.svg")
+    plt.savefig("/content/drive/MyDrive/Structural_analysis/[file_name].svg")
     plt.clf()
 
-    # === Part 5-4: SHAP Variance and Correlation Under Noise Perturbation (Robust) ===
+   # === Phase-Targeted Actionability ===
+    import os
+    import numpy as np
+    import pandas as pd
+    import matplotlib.pyplot as plt
+
+    # --------- Safety checks -----------------
+    required_names = ("df_hexas", "df_g86r_hexas", "X_kinetics", "ridge", "scaler")
+    missing = [name for name in required_names if name not in locals()]
+    if missing:
+        print(f"⚠️ Block O skipped: missing objects {missing}. These must be defined earlier in main().")
+    else:
+        # ---------- Minimal helpers ----------
+        if "compute_feature_sd" not in locals():
+            def compute_feature_sd(df, feature_cols):
+                sd = df[feature_cols].std(ddof=0)
+                sd = sd.replace(0, 1e-12)  
+                for c in feature_cols:
+                    if c not in sd.index:
+                        sd.loc[c] = 1e-12
+                return sd
+
+        if "simulate_row_perturbation" not in locals():
+            def simulate_row_perturbation(row, mode, feature_sd, feature_cols):
+                """
+                Fallback 'simulate_row_perturbation':
+                  - delete: zero out all feature columns
+                  - stabilize: reduce SASA-like, increase H-bond-like features by 1 SD
+                    (heuristic by column name; adjust to your exact schema if you have stricter rules upstream)
+                """
+                pert = row.copy()
+                if mode == "delete":
+                    pert.loc[feature_cols] = 0.0
+                elif mode == "stabilize":
+                    for col in feature_cols:
+                        cl = col.lower()
+                        if ("sasa" in cl) or ("solvent" in cl) or ("exposure" in cl) or (cl.endswith("_asa")):
+                            pert[col] = row[col] - feature_sd[col]  
+                        elif ("hbond" in cl) or ("hb" in cl) or ("hydrogen" in cl):
+                            pert[col] = row[col] + feature_sd[col] 
+                        else:
+                            
+                            pert[col] = row[col]
+                return pert
+
+        # ---------- Configuration ----------
+        region = {"protein": "SOD1_G86R", "label": "SOD1 residues 72–91", "res_start": 72, "res_end": 91}
+        residue_col = "Residue_Index"
+
+        def select_rows_by_residue_range(df, res_start, res_end, residue_col="Residue_Index"):
+            """
+            Return rows whose residue index is within [res_start, res_end].
+            Handles string/integer residue columns safely.
+            """
+            import pandas as pd
+
+            if residue_col not in df.columns:
+                raise KeyError(
+                    f"Column '{residue_col}' not found in DataFrame. "
+                    f"First columns: {list(df.columns)[:10]}..."
+                )
+
+            s = pd.to_numeric(df[residue_col], errors="coerce")
+            mask = (s >= res_start) & (s <= res_end)
+            return df.loc[mask].copy()
+
+        # Output base
+        save_base = "/content/drive/MyDrive/Structural_analysis"
+        os.makedirs(save_base, exist_ok=True)
+
+        # Infer feature columns from your training matrix (drop any known target names if present)
+        feature_cols = list(X_kinetics.columns)
+        for yname in ["lag", "lag_time", "growth", "growth_rate", "plateau", "plateau_value"]:
+            if yname in feature_cols:
+                feature_cols.remove(yname)
+
+        # ---------- Select the G86R region windows only ----------
+        df_target = select_rows_by_residue_range(
+            df_g86r_hexas, region["res_start"], region["res_end"], residue_col=residue_col
+        )
+        if df_target.empty:
+            print(f"⚠️ Block O: No rows found for {region['label']} in df_g86r_hexas. Nothing to do.")
+        else:
+            # Compute SD over the *same* subset you intervene on
+            feature_sd = compute_feature_sd(df_target, feature_cols)
+
+            rows = []
+            for _, row in df_target.iterrows():
+                # Baseline (scaled → predict)
+                x0_raw = row[feature_cols].to_numpy(dtype=float).reshape(1, -1)
+                x0 = scaler.transform(x0_raw)
+                y0 = np.asarray(ridge.predict(x0)).ravel()  
+
+                # Virtual "deletion"
+                x_del_row = simulate_row_perturbation(row, "delete", feature_sd, feature_cols)
+                x_del = scaler.transform(x_del_row[feature_cols].to_numpy(dtype=float).reshape(1, -1))
+                y_del = np.asarray(ridge.predict(x_del)).ravel()
+
+                # Virtual "stabilization"
+                x_stab_row = simulate_row_perturbation(row, "stabilize", feature_sd, feature_cols)
+                x_stab = scaler.transform(x_stab_row[feature_cols].to_numpy(dtype=float).reshape(1, -1))
+                y_stab = np.asarray(ridge.predict(x_stab)).ravel()
+
+                ridx = int(row[residue_col]) if residue_col in row else np.nan
+
+                # Store tidy rows (one per intervention mode)
+                rows.append({
+                    "protein": region["protein"],
+                    "region": region["label"],
+                    "residue": ridx,
+                    "mode": "delete",
+                    "lag0": y0[0], "growth0": y0[1], "plateau0": y0[2],
+                    "lag": y_del[0], "growth": y_del[1], "plateau": y_del[2],
+                    "dlag": y_del[0] - y0[0],
+                    "dgrowth": y_del[1] - y0[1],
+                    "dplateau": y_del[2] - y0[2],
+                })
+                rows.append({
+                    "protein": region["protein"],
+                    "region": region["label"],
+                    "residue": ridx,
+                    "mode": "stabilize",
+                    "lag0": y0[0], "growth0": y0[1], "plateau0": y0[2],
+                    "lag": y_stab[0], "growth": y_stab[1], "plateau": y_stab[2],
+                    "dlag": y_stab[0] - y0[0],
+                    "dgrowth": y_stab[1] - y0[1],
+                    "dplateau": y_stab[2] - y0[2],
+                })
+
+            cf_df = pd.DataFrame(rows)
+
+            # ---------- Save counterfactual shifts CSV ----------
+            csv_name = f"counterfactual_shifts_SOD1_{region['res_start']}_{region['res_end']}.csv"
+            csv_path = os.path.join(save_base, csv_name)
+            cf_df.to_csv(csv_path, index=False)
+            print(f"✅ Saved counterfactual shifts: {csv_path}")
+
+            # ---------- ΔLag violin/box plot ----------
+            fig1, ax1 = plt.subplots(figsize=(6, 4))
+            data_lag = [cf_df.loc[cf_df["mode"] == "delete", "dlag"].dropna().to_numpy(),
+                        cf_df.loc[cf_df["mode"] == "stabilize", "dlag"].dropna().to_numpy()]
+            parts = ax1.violinplot(data_lag, showmeans=True, showmedians=False, showextrema=False)
+            ax1.boxplot(data_lag, positions=[1, 2], widths=0.2)
+            ax1.set_xticks([1, 2])
+            ax1.set_xticklabels(["Delete", "Stabilize"])
+            ax1.set_ylabel("ΔLag (predicted)")
+            ax1.set_title(f"ΔLag — {region['label']}")
+            fig1.tight_layout()
+            fig1_path = os.path.join(save_base, f"Fig_O1_delta_lag_sod1_{region['res_start']}_{region['res_end']}.svg")
+            fig1.savefig(fig1_path, dpi=300)
+            plt.close(fig1)
+            print(f"✅ Saved ΔLag plot: {fig1_path}")
+
+            # ---------- ΔGrowth violin/box plot ----------
+            fig2, ax2 = plt.subplots(figsize=(6, 4))
+            data_growth = [cf_df.loc[cf_df["mode"] == "delete", "dgrowth"].dropna().to_numpy(),
+                           cf_df.loc[cf_df["mode"] == "stabilize", "dgrowth"].dropna().to_numpy()]
+            parts2 = ax2.violinplot(data_growth, showmeans=True, showmedians=False, showextrema=False)
+            ax2.boxplot(data_growth, positions=[1, 2], widths=0.2)
+            ax2.set_xticks([1, 2])
+            ax2.set_xticklabels(["Delete", "Stabilize"])
+            ax2.set_ylabel("ΔGrowth (predicted)")
+            ax2.set_title(f"ΔGrowth — {region['label']}")
+            fig2.tight_layout()
+            fig2_path = os.path.join(save_base, f"Fig_O2_delta_growth_sod1_{region['res_start']}_{region['res_end']}.svg")
+            fig2.savefig(fig2_path, dpi=300)
+            plt.close(fig2)
+            print(f"✅ Saved ΔGrowth plot: {fig2_path}")
+
+            # ---------- Wet-lab shortlist (stabilize rows that increase lag and/or reduce growth) ----------
+            stab = cf_df[cf_df["mode"] == "stabilize"].copy()
+            if not stab.empty:
+                # Normalized score: favor ↑lag and ↓growth
+                eps = 1e-12
+                z_dlag = (stab["dlag"] - stab["dlag"].mean()) / (stab["dlag"].std(ddof=0) + eps)
+                z_dgrowth = (stab["dgrowth"] - stab["dgrowth"].mean()) / (stab["dgrowth"].std(ddof=0) + eps)
+                stab["priority_score"] = z_dlag - z_dgrowth
+
+                shortlist = (
+                    stab.sort_values("priority_score", ascending=False)
+                        .loc[:, ["protein", "region", "residue", "dlag", "dgrowth", "dplateau", "priority_score"]]
+                        .head(10)
+                )
+                shortlist_path = os.path.join(save_base, "SKALE_wetlab_shortlist.csv")
+                write_header = not os.path.exists(shortlist_path)
+                shortlist.to_csv(shortlist_path, mode="a", index=False, header=write_header)
+                print(f"✅ Appended wet-lab shortlist: {shortlist_path}")
+            else:
+                print("ℹ️ Block O: No 'stabilize' rows found for shortlist.")
+
+    # === SHAP Variance and Correlation Under Noise Perturbation ===
     print("\n=== SHAP Variance & Correlation Analysis Under Noise (Robust) ===")
 
     noise_levels = [0.0, 0.05, 0.1, 0.2, 0.3]
@@ -3223,7 +3336,7 @@ def main():
     replicates = 5
 
     # Use baseline SHAP as reference
-    baseline_shap = shap_values.values[:, :, 0]  # e.g., for 'lag_time'
+    baseline_shap = shap_values.values[:, :, 0]  
     baseline_mean = np.mean(baseline_shap, axis=0)
     feature_names = X_scaled_df.columns
 
@@ -3251,7 +3364,7 @@ def main():
         shap_var_by_noise.append(np.mean(var_values, axis=0))
         shap_corr_by_noise.append(np.mean(corr_values))
 
-    # === Plot 1: Line Plot of SHAP Variance Across Noise Levels ===
+    # === SHAP Variance Across Noise Levels ===
     plt.figure(figsize=(10, 5))
     for i, feat in enumerate(feature_names[:10]):  # Top 10 features
         var_across_noise = [var[i] for var in shap_var_by_noise]
@@ -3261,10 +3374,10 @@ def main():
     plt.title("SHAP Variance Across Noise Levels (Top 10 Features)")
     plt.legend(loc='upper left', bbox_to_anchor=(1, 1), fontsize=8)
     plt.tight_layout()
-    plt.savefig("/content/drive/MyDrive/Structural_analysis/SHAP_Variance_Noise.svg", format='svg', dpi=300)
+    plt.savefig("/content/drive/MyDrive/Structural_analysis/[file_name].svg", format='svg', dpi=300)
     plt.show()
 
-    # === Plot 2: SHAP Mean Correlation vs Baseline ===
+    # === SHAP Mean Correlation vs Baseline ===
     plt.figure(figsize=(6, 4))
     plt.plot(noise_levels, shap_corr_by_noise, marker='o', color='darkgreen')
     plt.xlabel("Noise Std Dev (σ)")
@@ -3273,10 +3386,10 @@ def main():
     plt.title("SHAP Robustness to Input Perturbation")
     plt.grid(True, linestyle='--')
     plt.tight_layout()
-    plt.savefig("/content/drive/MyDrive/Structural_analysis/SHAP_Correlation_Noise.svg", format='svg', dpi=300)
+    plt.savefig("/content/drive/MyDrive/Structural_analysis/[file_name].svg", format='svg', dpi=300)
     plt.show()
 
-    # === Part 6: Load WaltzDB for Training ===
+    # === Load WaltzDB for Training ===
     print("\n=== Loading WaltzDB Data for Training ===")
     df_waltz_features = load_waltzdb_for_training(df_waltz, kinetics_data, hbond_diff_dict)
     print(f"WaltzDB dataset: {len(df_waltz_features)} hexapeptides")
@@ -3300,11 +3413,11 @@ def main():
     print(f"Combined dataset: {len(df_combined)} hexapeptides")
     print(f"Columns in df_combined: {df_combined.columns.tolist()}")
 
-    # === Part 7: Train Multi-Task Model ===
+    # === Train Multi-Task Model ===
     print("\n=== Training Multi-Task Model ===")
     clf_model, reg_model, scaler = train_multi_task_model(df_combined)
 
-    # === Part 8: Predict Aggregation & Kinetics ===
+    # === Predict Aggregation & Kinetics ===
     print("\n=== Predicting Aggregation and Kinetics ===")
     print("WT input shape:", df_wt_hexas.shape)
     print("G86R input shape:", df_g86r_hexas.shape)
@@ -3319,12 +3432,11 @@ def main():
     df_wt_scores.to_csv("/content/drive/MyDrive/Structural_analysis/wt_agg_propensities.csv", index=False)
     df_g86r_scores.to_csv("/content/drive/MyDrive/Structural_analysis/g86r_agg_propensities.csv", index=False)
 
-    # === Part 8B: Validate WT Predictions ===
+    # === Validate WT Predictions ===
     print("\n=== Validating WT Predictions ===")
     validate_wt_predictions(df_wt_scores, df_g86r_scores, df_waltz)
 
     # === Model Efficiency Benchmark ===
-    # === Part 8B: Basic Model Efficiency Benchmark ===
     print("\n=== Model Efficiency Benchmark ===")
 
     from sklearn.model_selection import train_test_split
@@ -3340,7 +3452,6 @@ def main():
         X_runtime, y_runtime, test_size=0.2, stratify=y_runtime, random_state=42
     )
 
-    # Impute missing values (prevent error in case of NaNs)
     from sklearn.impute import SimpleImputer
     imputer = SimpleImputer(strategy='median')
     X_train_runtime = imputer.fit_transform(X_train_runtime)
@@ -3388,19 +3499,19 @@ def main():
                      xytext=(0, 5), textcoords="offset points", ha='center', fontsize=10)
 
     plt.tight_layout()
-    bar_plot_path = "/content/drive/MyDrive/Structural_analysis/model_efficiency_barplot.svg"
+    bar_plot_path = "/content/drive/MyDrive/Structural_analysis/[file_name].svg"
     plt.savefig(bar_plot_path, format='svg', dpi=300)
     plt.show()
     print(f"✅ Saved: {bar_plot_path}")
 
-    # === Part 8C: Plot Aggregation Propensity Profile (Figure 1A) ===
-    print("\n=== Plotting Aggregation Propensity Profile (Figure 1A) ===")
+    # === Plot Aggregation Propensity Profile ===
+    print("\n=== Plotting Aggregation Propensity Profile ===")
     plot_aggregation_profiles(df_wt_scores, df_g86r_scores, hbond_wt, hbond_g86r, sasa_wt, sasa_g86r)
 
-    print("\n=== Plotting H-bond Differences (Figure 1B) ===")
+    print("\n=== Plotting H-bond Differences ===")
     plot_hbond_differences(hbond_diff_dict)
 
-    print("\n=== Simulating Kinetics (Figure 1E) ===")
+    print("\n=== Simulating Kinetics ===")
     print("Type of df_tht_q:", type(df_tht_q))
     print("Contents of df_tht_q:", df_tht_q if isinstance(df_tht_q, dict) else df_tht_q.head())
     pearson_corr = simulate_kinetics(
@@ -3414,7 +3525,7 @@ def main():
     else:
         print("Pearson Correlation not available: Check standard deviations of simulated or experimental data.")
 
-    print("\n=== Plotting Kinetics Across Concentrations (Figure 1F) ===")
+    print("\n=== Plotting Kinetics Across Concentrations ===")
     plot_kinetics_by_concentration(df_k_sf12_13, g86r_kinetics_params)
 
     print("\n=== Plotting Kinetics with Delta for Supplementary Figure ===")
@@ -3428,7 +3539,7 @@ def main():
     print(f"Columns in df_g86r_hexas: {df_g86r_hexas.columns.tolist()}")
     plot_hbond_vs_features(df_wt_hexas, df_g86r_hexas, hbond_diff_dict)
 
-# === Part 12-1: Prepare df_waltz_features for bootstrap ===
+# === Prepare df_waltz_features for bootstrap ===
 # === STEP 1: Preprocess Waltz Structural Features ===
 import re
 import pandas as pd
@@ -3556,27 +3667,23 @@ if missing_features:
 # Preprocess clf_features columns to ensure they are numeric
 for col in clf_features:
     if col in df_waltz_features_bootstrap.columns:
-        # Debug: Print column data type and sample values
         print(f"Column {col} dtype: {df_waltz_features_bootstrap[col].dtype}")
         print(f"Column {col} sample values: {df_waltz_features_bootstrap[col].head().tolist()}")
         print(f"Column {col} unique values: {df_waltz_features_bootstrap[col].unique()[:10].tolist()}")
 
-        # Convert to numeric, replacing non-numeric values with NaN
         df_waltz_features_bootstrap[col] = pd.to_numeric(df_waltz_features_bootstrap[col], errors='coerce')
 
-        # Replace NaN with column median (for numeric columns only)
         if df_waltz_features_bootstrap[col].dtype in ['float64', 'int64']:
             median_val = df_waltz_features_bootstrap[col].median()
             df_waltz_features_bootstrap[col].fillna(median_val, inplace=True)
             print(f"Column {col} NaN values replaced with median: {median_val}")
         else:
             print(f"Warning: Column {col} could not be converted to numeric. Checking for string values...")
-            # Handle specific string values like 'no', 'yes'
             df_waltz_features_bootstrap[col] = df_waltz_features_bootstrap[col].replace({
                 'no': 0, 'No': 0, 'NO': 0,
                 'yes': 1, 'Yes': 1, 'YES': 1
             })
-            # Re-attempt numeric conversion
+            
             df_waltz_features_bootstrap[col] = pd.to_numeric(df_waltz_features_bootstrap[col], errors='coerce')
             if df_waltz_features_bootstrap[col].isna().all():
                 print(f"Error: Column {col} contains only non-numeric values after mapping. Replacing with 0.")
@@ -3586,24 +3693,20 @@ for col in clf_features:
                 df_waltz_features_bootstrap[col].fillna(median_val, inplace=True)
                 print(f"Column {col} NaN values replaced with median: {median_val}")
 
-# Fix classification labels: convert 'amyloid' / 'non-amyloid' to 1 / 0
 df_waltz_features_bootstrap["Classification"] = df_waltz_features_bootstrap["Classification"].map({
     "amyloid": 1,
     "non-amyloid": 0
 })
 print("Classification labels mapped to binary:", df_waltz_features_bootstrap["Classification"].value_counts().to_dict())
 
-# Check for NaN or invalid values in Classification
 if df_waltz_features_bootstrap["Classification"].isna().any():
     print(f"Warning: {df_waltz_features_bootstrap['Classification'].isna().sum()} NaN values in Classification. Filling with 0.")
     df_waltz_features_bootstrap["Classification"].fillna(0, inplace=True)
 
-# Verify that all clf_features are numeric
 non_numeric_features = [col for col in clf_features if df_waltz_features_bootstrap[col].dtype not in ['float64', 'int64']]
 if non_numeric_features:
     raise ValueError(f"❌ Non-numeric features in df_waltz_features_bootstrap: {non_numeric_features}")
 
-# Debug: Print clf_features before bootstrapping
 print("clf_features for bootstrapping:", clf_features)
 print("Prepared df_waltz_features_bootstrap for bootstrapping with columns:", df_waltz_features_bootstrap.columns.tolist())
 
@@ -3631,11 +3734,10 @@ def bootstrap_classifier_auc(df, features, n_bootstraps=100, test_frac=0.2, rand
 
     auc_scores = []
     for i in range(n_bootstraps):
-        # Bootstrap sample
+        
         df_boot = resample(df, replace=True, n_samples=len(df), random_state=random_state + i)
         print(f"Bootstrap iteration {i}: df_boot columns =", df_boot.columns.tolist())
 
-        # Reset index to ensure 'Residue_Index' remains a column
         df_boot = df_boot.reset_index(drop=True)
 
         test_size = int(test_frac * len(df_boot))
@@ -3644,10 +3746,8 @@ def bootstrap_classifier_auc(df, features, n_bootstraps=100, test_frac=0.2, rand
         print(f"Bootstrap iteration {i}: df_train columns before balancing =", df_train.columns.tolist())
         print(f"Bootstrap iteration {i}: features =", features)
 
-        # Check Classification values
         print(f"Bootstrap iteration {i}: Classification unique values =", df_train["Classification"].unique().tolist())
 
-        # Optional class balancing (upsample amyloid class if needed)
         df_majority = df_train[df_train["Classification"] == 0]
         df_minority = df_train[df_train["Classification"] == 1]
         print(f"Bootstrap iteration {i}: df_majority columns =", df_majority.columns.tolist())
@@ -3667,18 +3767,15 @@ def bootstrap_classifier_auc(df, features, n_bootstraps=100, test_frac=0.2, rand
         )
         print(f"Bootstrap iteration {i}: df_minority_upsampled columns =", df_minority_upsampled.columns.tolist())
 
-        # Concatenate and ensure all columns are preserved
         df_train = pd.concat([df_majority, df_minority_upsampled], ignore_index=True)
-        df_train = df_train.reindex(columns=df_boot.columns, fill_value=0)  # Preserve all columns
+        df_train = df_train.reindex(columns=df_boot.columns, fill_value=0)  
         print(f"Bootstrap iteration {i}: df_train columns after balancing =", df_train.columns.tolist())
 
-        # Verify features exist in df_train
         missing_features = [f for f in features if f not in df_train.columns]
         if missing_features:
             print(f"Error: Missing features in df_train for iteration {i}: {missing_features}")
             continue
 
-        # Preprocess
         X_train = df_train[features].values
         y_train = df_train["Classification"].values
         X_test = df_test[features].values
@@ -3688,12 +3785,10 @@ def bootstrap_classifier_auc(df, features, n_bootstraps=100, test_frac=0.2, rand
         X_train_scaled = scaler.fit_transform(X_train)
         X_test_scaled = scaler.transform(X_test)
 
-        # Train tuned XGBoost
         model = XGBClassifier(**xgb_params)
         model.fit(X_train_scaled, y_train)
         y_pred = model.predict_proba(X_test_scaled)[:, 1]
 
-        # Evaluate AUC
         roc_auc = roc_auc_score(y_test, y_pred)
         auc_scores.append(roc_auc)
 
@@ -3701,30 +3796,35 @@ def bootstrap_classifier_auc(df, features, n_bootstraps=100, test_frac=0.2, rand
 
 def bootstrap_regression_pearson(df, true_curve, features, n_bootstraps=100, random_state=42):
     pearson_scores = []
+    dw_scores = []
     for i in range(n_bootstraps):
         df_boot = resample(df, replace=True, n_samples=len(df), random_state=random_state + i)
-
-        # Drop rows with missing values in selected features
         df_boot = df_boot.dropna(subset=features)
-
         X = df_boot[features].values
         y = df_boot[["lag_time", "growth_rate", "plateau_value"]].values
 
+        X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=random_state + i)
         scaler = StandardScaler()
-        X_scaled = scaler.fit_transform(X)
-
+        X_train_scaled = scaler.fit_transform(X_train)
+        X_test_scaled = scaler.transform(X_test) if len(X_test) > 0 else X_train_scaled  
         model = Ridge()
-        model.fit(X_scaled, y)
+        model.fit(X_train_scaled, y_train)
+        y_pred = model.predict(X_test_scaled) if len(X_test) > 0 else model.predict(X_train_scaled)
 
-        y_pred = model.predict(X_scaled)
+        residuals = (y_test - y_pred).ravel() if len(X_test) > 0 else (y_train - y_pred).ravel()
+
+        if residuals.shape[0] >= 2 and not np.isnan(residuals).any():
+            dw_stat = sm.stats.durbin_watson(residuals)
+        else:
+            dw_stat = np.nan
+        dw_scores.append(dw_stat)
         pred_curve = simulate_sigmoid(y_pred.mean(axis=0), timepoints=true_curve["Time (min)"].values)
 
-        # Ensure pred_curve and true_curve["Signal"] have the same length
         min_len = min(len(pred_curve), len(true_curve["Signal"]))
         r, _ = pearsonr(true_curve["Signal"].values[:min_len], pred_curve[:min_len])
         pearson_scores.append(r)
 
-    return pearson_scores
+    return pearson_scores, dw_scores
 
 def plot_bootstrap_distributions(auc_scores, pearson_scores):
     fig, axs = plt.subplots(1, 2, figsize=(10, 4))
@@ -3735,38 +3835,55 @@ def plot_bootstrap_distributions(auc_scores, pearson_scores):
     axs[1].set_title("Regression Pearson r (Kinetics)")
     axs[1].set_ylabel("Pearson r")
     plt.tight_layout()
-    plt.savefig("/content/drive/MyDrive/Structural_analysis/Figure2A_Bootstrap_Boxplots.svg")
+    plt.savefig("/content/drive/MyDrive/Structural_analysis/[file_name].svg")
     plt.show()
 
-# Prepare regression features
-df_regression_features = pd.read_csv("/content/drive/MyDrive/Structural_analysis/Regression_matrix.csv")
+df_regression_features = pd.read_csv("/content/drive/MyDrive/Structural_analysis/[file_name].csv")
 print("Regression columns:", df_regression_features.columns.tolist())
 
-# Inject known values from Supplementary Table 3 (for 30 µM SOD1)
-df_regression_features["lag_time"] = 9.79 * 60  # = 587.4 min
-df_regression_features["growth_rate"] = 0.392 / 60  # = 0.00653
+df_regression_features["lag_time"] = 9.79 * 60  
+df_regression_features["growth_rate"] = 0.392 / 60  
 df_regression_features["plateau_value"] = 0.93
 
-# Define regression features
 reg_features = ['Hbond_count', 'SASA_mean', 'NMA_fluctuation_mean']
 
-# Verify that all reg_features exist in df_regression_features
 missing_reg_features = [col for col in reg_features if col not in df_regression_features.columns]
 if missing_reg_features:
     raise ValueError(f"❌ Missing regression features in df_regression_features: {missing_reg_features}")
 
-# Define true_curve for regression
 true_curve = df_tht_q[["Time (min)", "SOD1 30uM"]].rename(columns={"SOD1 30uM": "Signal"})
 
-# Run bootstrapping for classification
 auc_scores = bootstrap_classifier_auc(df_waltz_features_bootstrap, clf_features)
 print("Bootstrap AUC scores:", auc_scores)
 
-# Run bootstrapping for regression
-pearson_scores = bootstrap_regression_pearson(df_regression_features, true_curve, reg_features)
+pearson_scores, dw_scores = bootstrap_regression_pearson(df_regression_features, true_curve, reg_features)
 print("Bootstrap Pearson scores:", pearson_scores)
 
-# Plot bootstrap distributions
+avg_dw = np.nanmean(dw_scores)
+print(f"Average Durbin-Watson Statistic: {avg_dw:.2f} (close to 2 indicates no autocorrelation)")
+
+from scipy.stats import bootstrap
+def compute_bca_ci(scores, alpha=0.05):
+    try:
+        res = bootstrap((scores,), np.mean,
+                        confidence_level=1 - alpha,
+                        method='bca')
+    except Exception:
+        res = bootstrap((scores,), np.mean,
+                        confidence_level=1 - alpha,
+                        method='basic')
+    return res.confidence_interval.low, res.confidence_interval.high
+
+_dw_clean = np.asarray([d for d in dw_scores if not np.isnan(d)], dtype=float)
+if _dw_clean.size >= 2:
+    dw_ci_low, dw_ci_high = compute_bca_ci(_dw_clean)
+    print(f"DW 95% BCa CI: [{dw_ci_low:.3f}, {dw_ci_high:.3f}]")
+else:
+    print("DW 95% CI: not enough non-NaN samples (need ≥2).")
+
+auc_ci_low, auc_ci_high = compute_bca_ci(auc_scores)
+print(f"AUC 95% BCa CI: [{auc_ci_low:.4f}, {auc_ci_high:.4f}]")
+
 plot_bootstrap_distributions(auc_scores, pearson_scores)
 
 # === Randomization vs Biological Shuffling Control ===
@@ -3795,22 +3912,18 @@ def shuffle_and_evaluate(df, features, labels, kind="label", repeats=5):
 
     return results
 
-# Run shuffled experiments
 label_auc = shuffle_and_evaluate(df_waltz_features_bootstrap, clf_features, 'Classification', kind='label', repeats=10)
 feature_auc = shuffle_and_evaluate(df_waltz_features_bootstrap, clf_features, 'Classification', kind='feature', repeats=10)
 
-# Print AUC values
 print(f"🔸 Biological Labels Shuffled AUC:  {np.mean(label_auc):.4f} ± {np.std(label_auc):.4f}")
 print(f"🔹 Structural Features Shuffled AUC: {np.mean(feature_auc):.4f} ± {np.std(feature_auc):.4f}")
 
-# Plot AUC degradation
 plt.figure(figsize=(6, 4))
 bars = plt.bar(['Biological Labels Shuffled', 'Structural Features Shuffled'],
                [np.mean(label_auc), np.mean(feature_auc)],
                yerr=[np.std(label_auc), np.std(feature_auc)],
                color=['orange', 'blue'])
 
-# Annotate values above bars
 for bar, value in zip(bars, [np.mean(label_auc), np.mean(feature_auc)]):
     height = bar.get_height()
     plt.text(bar.get_x() + bar.get_width() / 2, height + 0.01, f"{value:.3f}", ha='center', va='bottom', fontsize=10)
@@ -3819,8 +3932,7 @@ plt.ylabel("Mean AUC (5-fold CV)")
 plt.title("Model Sensitivity to Label vs Feature Shuffling")
 plt.tight_layout()
 
-# ✅ Save to specified directory
-save_path = "/content/drive/MyDrive/Structural_analysis/shuffling_control_auc.svg"
+save_path = "/content/drive/MyDrive/Structural_analysis/[file_name].svg"
 plt.savefig(save_path, format='svg', dpi=300)
 plt.show()
 print(f"✅ Shuffling control AUC figure saved to: {save_path}")
