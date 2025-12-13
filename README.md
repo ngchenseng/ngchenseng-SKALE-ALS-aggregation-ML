@@ -1,7 +1,7 @@
 # SKALE: Multiscale Machine Learning for ALS Protein Aggregation
 
-This repository contains the **TP9.py** script, a complete implementation of the **Scalable Kinetics and Aggregation Learning Engine (SKALE)**.  
-The pipeline integrates sequence motifs, AlphaFold-derived structural descriptors, and experimental kinetics to predict and interpret aggregation propensity of ALS-linked proteins such as **SOD1** and **TDP-43**.
+This repository contains the Python script, a complete implementation of the **Scalable Kinetics and Aggregation Learning Engine (SKALE)**.  
+The pipeline integrates sequence motifs, AlphaFold-derived structural descriptors, and experimental kinetics to predict and interpret aggregation propensity of ALS-linked proteins such as **SOD1**, **TDP-43**, **PRNP** and **MAPT**.
 
 ---
 
