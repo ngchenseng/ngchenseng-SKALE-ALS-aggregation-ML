@@ -1,0 +1,96 @@
+# === Hydrogen Bond Analysis_Part 1 ===
+# Install necessary packages 
+!pip install mdtraj pandas
+
+import mdtraj as md
+import pandas as pd
+
+# Define mutation label at the beginning
+mut_label = 'g86r'  # Change this to any mutation label (e.g., 'wt', 's332n')
+
+# Paths to PDB structures based on mutation label
+pdb_paths = {
+    'wt': f'/content/drive/MyDrive/[file_name]/sod1_wt_hb.pdb',
+    'g86r': f'/content/drive/MyDrive/[file_name]/sod1_{mut_label}_hb.pdb'
+}
+
+# Function to perform analysis
+def analyze_structure(label, pdb_file):
+    # Initialize results for this structure
+    sasa_results = []
+    hbond_results = []
+    summary_results = []
+
+    # Load structure
+    traj = md.load(pdb_file)
+
+    # Calculate SASA
+    sasa_per_residue = md.shrake_rupley(traj, mode='residue')
+    sasa_per_residue_angstrom = sasa_per_residue[0] * 100  # convert nm² → Å²
+
+    for i, sasa in enumerate(sasa_per_residue_angstrom):
+        sasa_results.append({
+            'Structure': label,
+            'Residue_Index': i + 1,
+            'Residue_Name': traj.topology.residue(i).name,
+            'SASA (Å^2)': sasa
+        })
+
+    # Compute hydrogen bonds
+    hbonds = md.baker_hubbard(traj, periodic=False)
+    distances = md.compute_distances(traj, [[h[0], h[2]] for h in hbonds])
+
+    # Store H-bond data
+    for i, hbond in enumerate(hbonds):
+        donor_idx, hydrogen_idx, acceptor_idx = hbond
+        donor_res = traj.topology.atom(donor_idx).residue
+        acceptor_res = traj.topology.atom(acceptor_idx).residue
+
+        hbond_results.append({
+            'Structure': label,
+            'Donor_Residue': f"{donor_res.name}{donor_res.index + 1}",
+            'Acceptor_Residue': f"{acceptor_res.name}{acceptor_res.index + 1}",
+            'Donor_Atom': traj.topology.atom(donor_idx).name,
+            'Acceptor_Atom': traj.topology.atom(acceptor_idx).name,
+            'Distance (Å)': distances[0][i]
+        })
+
+    # Save summary
+    summary_results.append({
+        'Structure': label,
+        'Total_Hydrogen_Bonds': len(hbonds)
+    })
+
+    return sasa_results, hbond_results, summary_results
+
+# Process all structures
+all_sasa_results = []
+all_hbond_results = []
+all_summary_results = []
+
+for label, pdb_file in pdb_paths.items():
+    sasa_res, hbond_res, summary_res = analyze_structure(label, pdb_file)
+    all_sasa_results.extend(sasa_res)
+    all_hbond_results.extend(hbond_res)
+    all_summary_results.extend(summary_res)
+
+# Save SASA data
+sasa_df = pd.DataFrame(all_sasa_results)
+sasa_df.to_csv(f'/content/drive/MyDrive/Structural_analysis6/SASA_results_{mut_label.upper()}.csv', index=False)
+
+# Save Hydrogen bond data
+hbond_df = pd.DataFrame(all_hbond_results)
+hbond_df.to_csv(f'/content/drive/MyDrive/Structural_analysis6/Hydrogen_bonds_results_{mut_label.upper()}.csv', index=False)
+
+# Print H-bond summary
+summary_df = pd.DataFrame(all_summary_results)
+summary_df.to_csv(f'/content/drive/MyDrive/Structural_analysis6/Hydrogen_bonds_summary_{mut_label.upper()}.csv', index=False)
+
+print("\n===== Hydrogen Bond Summary =====")
+for row in all_summary_results:
+    print(f"{row['Structure']}: {row['Total_Hydrogen_Bonds']} hydrogen bonds")
+
+print("\n✅ Analysis complete! Results saved:")
+print(f"- SASA_results_{mut_label.upper()}.csv")
+print(f"- Hydrogen_bonds_results_{mut_label.upper()}.csv (including distances)")
+print(f"- Hydrogen_bonds_summary_{mut_label.upper()}.csv (total counts)")
